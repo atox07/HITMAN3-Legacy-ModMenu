@@ -18,6 +18,12 @@ constexpr std::uintptr_t DestructorRva = 0x2d0440;
 constexpr std::uintptr_t SetterRva = 0x137a30;
 constexpr std::uintptr_t PrimaryVtableRva = 0x1800408;
 constexpr std::size_t InvincibilityOffset = 0xd38;
+constexpr std::uintptr_t SetFlagsRva = 0x32caa0;
+constexpr std::uintptr_t LimitedAmmoFlagMappingRva = 0x3d4996;
+constexpr std::size_t MovementFlagsOffset = 0xf68;
+constexpr std::size_t LocomotionFlagsOffset = 0xf70;
+constexpr std::size_t CustomFlagsOffset = 0xf78;
+constexpr std::uint64_t LimitedAmmoFlag = 1ull << 25;
 
 // These instructions identify the 3.10.0.0 ZHitman5 constructor and destructor
 // that write the primary MSVC vtable, and the engine's bool property setter.
@@ -35,12 +41,25 @@ constexpr unsigned char SetterCode[] = {
     0xff, 0xff, 0xe9, 0x4f, 0x33, 0x1e, 0x00
 };
 
+// The native flag writer stores these three values on ZHitman5. The
+// CrippleBox flag mapping independently identifies bit 25 as limited ammo.
+constexpr unsigned char SetFlagsCode[] = {
+    0x48, 0x89, 0x91, 0x68, 0x0f, 0x00, 0x00, 0x44, 0x89, 0x81, 0x70,
+    0x0f, 0x00, 0x00, 0x4c, 0x89, 0x89, 0x78, 0x0f, 0x00, 0x00, 0xc3
+};
+constexpr unsigned char LimitedAmmoFlagMappingCode[] = {
+    0x80, 0x79, 0x3e, 0x00, 0x75, 0x09, 0x48, 0x0f, 0xba, 0xf0, 0x19,
+    0x48, 0x89, 0x41, 0x70
+};
+
 using Construct = void* (*)(void*, void*);
 using Destruct = void (*)(void*);
 using SetBool = void (*)(std::uint8_t*, const bool*);
 Construct originalConstructor = nullptr;
 Destruct originalDestructor = nullptr;
 SetBool setInvincibility = nullptr;
+using SetFlags = void (*)(void*, std::uint64_t, std::uint32_t, std::uint64_t);
+SetFlags setFlags = nullptr;
 void* ctorTarget = nullptr;
 void* dtorTarget = nullptr;
 const void* expectedVtable = nullptr;
@@ -48,6 +67,49 @@ std::mutex playerMutex;
 void* activePlayer = nullptr;
 std::atomic<int> state{-1};
 std::atomic<int> pending{-1};
+std::atomic<int> ammoState{-1};
+std::atomic<int> pendingAmmo{-1};
+bool ammoOverride = false;
+std::uint64_t originalAmmoFlag = 0;
+
+void ResetPlayerState() {
+    state.store(-1);
+    pending.store(-1);
+    ammoState.store(-1);
+    pendingAmmo.store(-1);
+    ammoOverride = false;
+    originalAmmoFlag = 0;
+}
+
+void UpdateAmmo(std::uint8_t* player) {
+    if (!setFlags)
+        return;
+
+    std::uint64_t flags = 0;
+    std::memcpy(&flags, player + CustomFlagsOffset, sizeof(flags));
+    const int request = pendingAmmo.exchange(-1);
+    std::uint64_t nextFlags = flags;
+    if (request == 1 && !ammoOverride) {
+        originalAmmoFlag = flags & LimitedAmmoFlag;
+        ammoOverride = true;
+        TraceLoader("Infinite ammo enabled");
+    } else if (request == 0 && ammoOverride) {
+        nextFlags = (flags & ~LimitedAmmoFlag) | originalAmmoFlag;
+        ammoOverride = false;
+        TraceLoader("Infinite ammo disabled");
+    }
+    if (ammoOverride)
+        nextFlags &= ~LimitedAmmoFlag;
+
+    if (nextFlags != flags) {
+        std::uint64_t movement = 0;
+        std::uint32_t locomotion = 0;
+        std::memcpy(&movement, player + MovementFlagsOffset, sizeof(movement));
+        std::memcpy(&locomotion, player + LocomotionFlagsOffset, sizeof(locomotion));
+        setFlags(player, movement, locomotion, nextFlags);
+    }
+    ammoState.store(ammoOverride ? 1 : 0);
+}
 
 void* ConstructPlayer(void* self, void* info) {
     void* player = originalConstructor(self, info);
@@ -56,8 +118,7 @@ void* ConstructPlayer(void* self, void* info) {
 
     std::lock_guard lock(playerMutex);
     activePlayer = player;
-    state.store(-1);
-    pending.store(-1);
+    ResetPlayerState();
     TraceLoader("Captured ZHitman5");
     return player;
 }
@@ -67,8 +128,7 @@ void DestructPlayer(void* self) {
         std::lock_guard lock(playerMutex);
         if (activePlayer == self) {
             activePlayer = nullptr;
-            state.store(-1);
-            pending.store(-1);
+            ResetPlayerState();
         }
     }
     originalDestructor(self);
@@ -111,6 +171,12 @@ bool Player::Start() {
     }
     ctorTarget = ctor;
     dtorTarget = dtor;
+    if (!std::memcmp(base + SetFlagsRva, SetFlagsCode, sizeof(SetFlagsCode))
+        && !std::memcmp(base + LimitedAmmoFlagMappingRva, LimitedAmmoFlagMappingCode,
+            sizeof(LimitedAmmoFlagMappingCode))) {
+        setFlags = reinterpret_cast<SetFlags>(base + SetFlagsRva);
+    }
+    TraceLoader(setFlags ? "Native limited-ammo flag available" : "Infinite ammo signatures did not match");
     return true;
 }
 
@@ -132,6 +198,7 @@ void Player::Update() {
         TraceLoader(enabled ? "Invincibility enabled" : "Invincibility disabled");
     }
     state.store(*property != 0 ? 1 : 0);
+    UpdateAmmo(static_cast<std::uint8_t*>(activePlayer));
 }
 
 int Player::InvincibilityState() {
@@ -140,4 +207,12 @@ int Player::InvincibilityState() {
 
 void Player::RequestInvincibility(bool enabled) {
     pending.store(enabled ? 1 : 0);
+}
+
+int Player::InfiniteAmmoState() {
+    return ammoState.load();
+}
+
+void Player::RequestInfiniteAmmo(bool enabled) {
+    pendingAmmo.store(enabled ? 1 : 0);
 }

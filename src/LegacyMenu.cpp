@@ -262,6 +262,13 @@ void LegacyMenu::Draw() {
                 if (state < 0)
                     ImGui::TextDisabled(player_ ? "Disponibile durante la missione." : "Build non riconosciuta dai controlli giocatore.");
 
+                const int ammoState = Player::InfiniteAmmoState();
+                bool infiniteAmmo = ammoState == 1;
+                ImGui::BeginDisabled(ammoState < 0);
+                if (ImGui::Checkbox("Munizioni infinite", &infiniteAmmo))
+                    Player::RequestInfiniteAmmo(infiniteAmmo);
+                ImGui::EndDisabled();
+
                 bool noPause = noPause_.load();
                 if (ImGui::Checkbox("Continua quando il gioco perde il focus", &noPause))
                     noPause_.store(noPause);

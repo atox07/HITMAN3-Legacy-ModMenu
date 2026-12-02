@@ -7,4 +7,6 @@ void Stop();
 void Update();
 int InvincibilityState();
 void RequestInvincibility(bool enabled);
+int InfiniteAmmoState();
+void RequestInfiniteAmmo(bool enabled);
 }
