@@ -35,7 +35,8 @@ void WriteLog(const char* message, DWORD error = ERROR_SUCCESS, bool reset = fal
         return;
 
     std::copy(std::begin(name), std::end(name), path + length);
-    const HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    const DWORD access = reset ? GENERIC_WRITE : FILE_APPEND_DATA;
+    const HANDLE file = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, reset ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return;
