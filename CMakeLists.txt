@@ -20,8 +20,12 @@ add_library(LegacyModMenu SHARED src/LegacyMenu.cpp)
 set_target_properties(LegacyModMenu PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED YES
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/package/Retail/mods>"
 )
+# Match the runtime used by the original loader across the entire link graph.
+set_property(TARGET LegacyModMenu ZHMModSDK ZHMGlacierSDK spdlog minhook
+    PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
+)
+
 target_compile_definitions(LegacyModMenu PRIVATE UNICODE _UNICODE)
 target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK user32 gdi32 comctl32 version)
