@@ -24,17 +24,23 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Enable loader diagnostics
+        run: git -C upstream apply --ignore-space-change --whitespace=nowarn ../patches/loader-diagnostics.patch
+
       - name: Configure
         run: cmake -S . -B build -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
       - name: Build
-        run: cmake --build build --config RelWithDebInfo --target LegacyModMenu --parallel
+        run: cmake --build build --config RelWithDebInfo --target LegacyModMenu DirectInputProxy --parallel
 
       - name: Package
         shell: pwsh
         run: |
-          $dll = 'build/package/Retail/mods/LegacyModMenu.dll'
-          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing $dll" }
+          foreach ($dll in @('dinput8.dll', 'ZHMModSDK.dll', 'mods/LegacyModMenu.dll')) {
+            if (!(Test-Path -LiteralPath "build/package/Retail/$dll" -PathType Leaf)) {
+              throw "Missing $dll"
+            }
+          }
           Copy-Item README.md, LICENSE -Destination 'build/package'
 
       - name: Upload DLL

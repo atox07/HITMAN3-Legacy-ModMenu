@@ -15,7 +15,13 @@ Player invincibility, guard invisibility, noclip, inventory grants, player model
 
 1. Open **Actions → Build mod DLL → Run workflow**.
 2. Download the **HITMAN3-Legacy-ModMenu-x64** artifact from the completed run.
-3. With the game closed, copy the artifact's `Retail/mods/LegacyModMenu.dll` into the game's `Retail/mods` directory. The v1.0.0 `dinput8.dll` and `ZHMModSDK.dll` belong directly in the game's `Retail` directory.
+3. With the game closed, merge the artifact's `Retail` directory into the game's `Retail` directory. Copy `dinput8.dll` and `ZHMModSDK.dll` beside `HITMAN3.exe`, and copy `LegacyModMenu.dll` into `Retail/mods`. Replace the previous versions of these files.
 4. Launch the game, enter an offline mission and press **F7**. Remove `LegacyModMenu.dll` to uninstall this plugin.
 
-The game executable and SDK binaries are not included. The workflow pins the SDK source revision. Source and plugin are distributed under GPL-3.0-only.
+## Diagnostics
+
+Open `%TEMP%\HITMAN3-LegacyLoader.log` to see where the proxy looks for the SDK and the plugin and to capture Windows loader errors. The proxy resets this log at startup.
+
+Open `%TEMP%\HITMAN3-LegacyModMenu.log` to see plugin initialization, F7 events and panel creation. This file is reset when the SDK calls the plugin's initialization hook.
+
+The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.

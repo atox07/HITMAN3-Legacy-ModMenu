@@ -15,6 +15,13 @@ add_subdirectory("${ZHM_SDK_ROOT}/External/spdlog" sdk/spdlog EXCLUDE_FROM_ALL)
 add_subdirectory("${ZHM_SDK_ROOT}/External/minhook" sdk/minhook EXCLUDE_FROM_ALL)
 add_subdirectory("${ZHM_SDK_ROOT}/ZHMGlacierSDK" sdk/glacier EXCLUDE_FROM_ALL)
 add_subdirectory("${ZHM_SDK_ROOT}/ZHMModSDK" sdk/mod-sdk EXCLUDE_FROM_ALL)
+add_subdirectory("${ZHM_SDK_ROOT}/DirectInputProxy" sdk/direct-input EXCLUDE_FROM_ALL)
+
+target_include_directories(ZHMModSDK PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(DirectInputProxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+set_property(TARGET ZHMModSDK DirectInputProxy PROPERTY
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/package/Retail>"
+)
 
 add_library(LegacyModMenu SHARED src/LegacyMenu.cpp)
 set_target_properties(LegacyModMenu PROPERTIES
@@ -23,7 +30,7 @@ set_target_properties(LegacyModMenu PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/package/Retail/mods>"
 )
 # Match the runtime used by the original loader across the entire link graph.
-set_property(TARGET LegacyModMenu ZHMModSDK ZHMGlacierSDK spdlog minhook
+set_property(TARGET LegacyModMenu ZHMModSDK DirectInputProxy ZHMGlacierSDK spdlog minhook
     PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
 )
 

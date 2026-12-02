@@ -1,0 +1,286 @@
+diff --git a/ZHMModSDK/Src/ModLoader.cpp b/ZHMModSDK/Src/ModLoader.cpp
+--- a/ZHMModSDK/Src/ModLoader.cpp
++++ b/ZHMModSDK/Src/ModLoader.cpp
+@@ -10,141 +10,152 @@
+ #include "HookImpl.h"
+ #include "IPluginInterface.h"
+ #include "Logging.h"
++#include "LoaderTrace.h"
+ #include "Util/StringUtils.h"
+ 
+ ModLoader::ModLoader()
+ {
+ 	
+ }
+ 
+ ModLoader::~ModLoader()
+ {
+ 	Hooks::Engine_Init->RemoveDetoursWithContext(this);
+ 	UnloadAllMods();
+ }
+ 
+ void ModLoader::Startup()
+ {
++	TraceLoader("SDK startup");
+ 	// Notify all loaded mods that the engine has intialized once it has.
+ 	Hooks::Engine_Init->AddDetour(this, [](void* p_Ctx, auto p_Hook, void* th, void* a2)
+ 	{
+ 		auto s_Result = p_Hook->CallOriginal(th, a2);
+ 
+ 		auto s_Loader = reinterpret_cast<ModLoader*>(p_Ctx);
+ 
+ 		for (auto& s_Mod : s_Loader->m_LoadedMods)
+ 			s_Mod.second.PluginInterface->OnEngineInitialized();
+ 
+ 		return HookResult<bool>(HookAction::Return{}, s_Result);
+ 	});
+ 	
+ 	LoadAllMods();
+ }
+ 
+ void ModLoader::LoadAllMods()
+ {
+ 	// Discover and load mods.
+ 	char s_ExePathStr[MAX_PATH];
+ 	auto s_PathSize = GetModuleFileNameA(nullptr, s_ExePathStr, MAX_PATH);
+ 
+ 	if (s_PathSize == 0)
+ 		return;
+ 
+ 	std::filesystem::path s_ExePath(s_ExePathStr);
+ 	auto s_ExeDir = s_ExePath.parent_path();
+ 	
+ 	const auto s_ModPath = absolute(s_ExeDir / "mods");
++	TraceLoader("Scanning", s_ModPath.string().c_str());
+ 	
+ 	if (exists(s_ModPath) && is_directory(s_ModPath))
+ 	{
+ 		Logger::Debug("Looking for mods in '{}'...", s_ModPath.string());
+ 		
+ 		for (const auto& s_Entry : std::filesystem::directory_iterator(s_ModPath))
+ 		{
+ 			if (!s_Entry.is_regular_file())
+ 				continue;
+ 
+ 			if (s_Entry.path().extension() != ".dll")
+ 				continue;
+ 
+ 			LoadMod(s_Entry.path().stem().string());
+ 		}
+ 	}
+ 	else
+ 	{
++		TraceLoader("Mod directory missing", s_ModPath.string().c_str());
+ 		Logger::Warn("Mod directory '{}' not found.", s_ModPath.string());
+ 	}
+ }
+ 
+ void ModLoader::LoadMod(const std::string& p_Name)
+ {
+ 	const std::string s_Name = Util::StringUtils::ToLowerCase(p_Name);
+ 	
+ 	if (m_LoadedMods.find(s_Name) != m_LoadedMods.end())
+ 	{
+ 		Logger::Warn("A mod with the same name ({}) is already loaded. Skipping.", p_Name);
+ 		return;
+ 	}
+ 
+ 	char s_ExePathStr[MAX_PATH];
+ 	auto s_PathSize = GetModuleFileNameA(nullptr, s_ExePathStr, MAX_PATH);
+ 
+ 	if (s_PathSize == 0)
+ 		return;
+ 
+ 	std::filesystem::path s_ExePath(s_ExePathStr);
+ 	auto s_ExeDir = s_ExePath.parent_path();
+ 
+ 	const auto s_ModulePath = absolute(s_ExeDir / ("mods/" + p_Name + ".dll"));
+ 	
+ 	if (!exists(s_ModulePath) || !is_regular_file(s_ModulePath))
+ 	{
+ 		Logger::Warn("Could not find mod '{}'.", p_Name);
+ 	}
+ 	
+ 	Logger::Info("Attempting to load mod '{}'.", p_Name);
+ 	Logger::Debug("Module path is '{}'.", s_ModulePath.string().c_str());
+ 
+-	const auto s_Module = LoadLibraryA(s_ModulePath.string().c_str());
++	TraceLoader("Loading plugin", s_ModulePath.string().c_str());
++	const auto s_Module = LoadLibraryW(s_ModulePath.c_str());
+ 
+ 	if (s_Module == nullptr)
+ 	{
+-		Logger::Warn("Failed to load mod. Error: {}", GetLastError());
++		const DWORD error = GetLastError();
++		TraceLoader("LoadLibraryW failed", p_Name.c_str(), error);
++		Logger::Warn("Failed to load mod. Error: {}", error);
+ 		return;
+ 	}
+ 
+ 	const auto s_GetPluginInterfaceAddr = GetProcAddress(s_Module, "GetPluginInterface");
+ 
+ 	if (s_GetPluginInterfaceAddr == nullptr)
+ 	{
++		TraceLoader("GetPluginInterface missing", p_Name.c_str(), GetLastError());
+ 		Logger::Warn("Could not find plugin interface for mod. Make sure that the 'GetPluginInterface' method is exported.");
+ 		FreeLibrary(s_Module);
+ 		return;
+ 	}
+ 
+ 	const auto s_GetPluginInterface = reinterpret_cast<GetPluginInterface_t>(s_GetPluginInterfaceAddr);
+ 
+ 	auto* s_PluginInterface = s_GetPluginInterface();
+ 
+ 	if (s_PluginInterface == nullptr)
+ 	{
++		TraceLoader("Plugin returned a null interface", p_Name.c_str());
+ 		Logger::Warn("Mod returned a null plugin interface.");
+ 		FreeLibrary(s_Module);
+ 		return;
+ 	}
+ 	
++	TraceLoader("Calling plugin Init", p_Name.c_str());
+ 	s_PluginInterface->Init();
++	TraceLoader("Plugin Init returned", p_Name.c_str());
+ 
+ 	Logger::Info("Initialized mod '{}'.", p_Name);
+ 
+ 	LoadedMod s_Mod{};
+ 	s_Mod.Module = s_Module;
+ 	s_Mod.PluginInterface = s_PluginInterface;
+ 
+ 	m_LoadedMods[s_Name] = s_Mod;
+ 
+ 	// If the engine is already initialized, inform the mod.
+-	if (*Globals::GameTimeManager != nullptr)
++	if (Globals::GameTimeManager && *Globals::GameTimeManager)
+ 		s_PluginInterface->OnEngineInitialized();
+ }
+ 
+diff --git a/DirectInputProxy/Src/DirectInputProxy.cpp b/DirectInputProxy/Src/DirectInputProxy.cpp
+--- a/DirectInputProxy/Src/DirectInputProxy.cpp
++++ b/DirectInputProxy/Src/DirectInputProxy.cpp
+@@ -2,96 +2,121 @@
+ #include <unordered_set>
+ #include <Windows.h>
+ #include <TlHelp32.h>
++#include "LoaderTrace.h"
+ 
+ static HMODULE g_OriginalDirectInput = nullptr;
+ static HMODULE g_ZHMModSDK = nullptr;
+ 
+ typedef HRESULT (__stdcall* DirectInput8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+ static DirectInput8Create_t o_DirectInput8Create = nullptr;
+ 
+ static std::unordered_set<HANDLE>* g_SuspendedThreads = nullptr;
+ 
+ void SuspendAllThreadsButCurrent()
+ {
+ 	if (g_SuspendedThreads != nullptr)
+ 		return;
+ 
+ 	g_SuspendedThreads = new std::unordered_set<HANDLE>();
+ 
+ 	HANDLE s_Snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+ 
+ 	if (s_Snapshot == INVALID_HANDLE_VALUE)
+ 		return;
+ 
+ 	auto s_CurrentThread = GetCurrentThreadId();
+ 
+ 	THREADENTRY32 s_ThreadEntry{};
+ 	s_ThreadEntry.dwSize = sizeof(s_ThreadEntry);
+ 
+ 	if (Thread32First(s_Snapshot, &s_ThreadEntry))
+ 	{
+ 		do
+ 		{
+ 			if (s_ThreadEntry.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(s_ThreadEntry.th32OwnerProcessID) &&
+ 				s_ThreadEntry.th32ThreadID != s_CurrentThread &&
+ 				s_ThreadEntry.th32OwnerProcessID == GetCurrentProcessId())
+ 			{
+ 				HANDLE s_Thread = OpenThread(THREAD_ALL_ACCESS, false, s_ThreadEntry.th32ThreadID);
+ 
+ 				if (s_Thread != nullptr)
+ 					g_SuspendedThreads->insert(s_Thread);
+ 			}
+ 
+ 			s_ThreadEntry.dwSize = sizeof(s_ThreadEntry);
+ 		} while (Thread32Next(s_Snapshot, &s_ThreadEntry));
+ 	}
+ 
+ 	CloseHandle(s_Snapshot);
+ 
+ 	for (auto* s_Thread : *g_SuspendedThreads)
+ 		SuspendThread(s_Thread);
+ }
+ 
+ void ResumeSuspendedThreads()
+ {
+ 	if (g_SuspendedThreads == nullptr)
+ 		return;
+ 
+ 	for (auto* s_Thread : *g_SuspendedThreads)
+ 	{
+ 		ResumeThread(s_Thread);
+ 		CloseHandle(s_Thread);
+ 	}
+ 
+ 	delete g_SuspendedThreads;
+ 	g_SuspendedThreads = nullptr;
+ }
+ 
+ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
+ {
+ 	if (fdwReason == DLL_PROCESS_ATTACH)
+ 	{
++		TraceLoader("DirectInput proxy attached", "", ERROR_SUCCESS, true);
+ 		char s_Dinput8Path[MAX_PATH];
+ 
+ 		if (!GetSystemDirectoryA(s_Dinput8Path, sizeof(s_Dinput8Path)))
+ 			return false;
+ 
+ 		strcat_s(s_Dinput8Path, sizeof(s_Dinput8Path), "\\dinput8.dll");
+ 
+ 		g_OriginalDirectInput = LoadLibraryA(s_Dinput8Path);
+ 
+ 		if (g_OriginalDirectInput == nullptr)
+ 			return false;
+ 
+ 		o_DirectInput8Create = reinterpret_cast<DirectInput8Create_t>(GetProcAddress(g_OriginalDirectInput, "DirectInput8Create"));
+ 
+ 		if (o_DirectInput8Create == nullptr)
+ 			return false;
+ 
+-		g_ZHMModSDK = LoadLibraryA("ZHMModSDK");
++		wchar_t sdkPath[MAX_PATH]{};
++		const DWORD length = GetModuleFileNameW(hinstDLL, sdkPath, MAX_PATH);
++		if (!length || length >= MAX_PATH)
++		{
++			TraceLoader("Could not locate DirectInput proxy", "", GetLastError());
++			return true;
++		}
+ 
++		wchar_t* fileName = sdkPath + length;
++		while (fileName > sdkPath && fileName[-1] != L'\\')
++			--fileName;
++		constexpr wchar_t sdkName[] = L"ZHMModSDK.dll";
++		if (fileName - sdkPath + sizeof(sdkName) / sizeof(*sdkName) > MAX_PATH)
++		{
++			TraceLoader("SDK path too long");
++			return true;
++		}
++		for (size_t i = 0; i < sizeof(sdkName) / sizeof(*sdkName); ++i)
++			fileName[i] = sdkName[i];
++
++		g_ZHMModSDK = LoadLibraryW(sdkPath);
+ 		if (g_ZHMModSDK == nullptr)
+-			return false;
++		{
++			TraceLoader("Could not load adjacent ZHMModSDK.dll", "", GetLastError());
++			return true;
++		}
++		TraceLoader("Adjacent ZHMModSDK.dll loaded");
+ 
+ 		// These threads allow an external process to cause the SDK to unload and reload.
+ 		// This is useful for hot-reloading scenarios, where we don't want to restart the entire
