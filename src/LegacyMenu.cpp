@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <iterator>
 #include <mutex>
@@ -25,6 +26,32 @@ constexpr int RefreshId = 101;
 constexpr int WakeId = 102;
 constexpr int NoPauseId = 103;
 constexpr UINT_PTR RefreshTimer = 1;
+
+void WriteLog(const char* message, DWORD error = ERROR_SUCCESS, bool reset = false) noexcept {
+    constexpr wchar_t name[] = L"HITMAN3-LegacyModMenu.log";
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(path)), path);
+    if (!length || length + std::size(name) > std::size(path))
+        return;
+
+    std::copy(std::begin(name), std::end(name), path + length);
+    const HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, reset ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    char line[256]{};
+    const int size = std::snprintf(line, sizeof(line), "%02d:%02d:%02d [PID %lu] %s (Win32=%lu)\r\n",
+        static_cast<int>(time.wHour), static_cast<int>(time.wMinute), static_cast<int>(time.wSecond),
+        GetCurrentProcessId(), message, error);
+    if (size > 0 && static_cast<size_t>(size) < sizeof(line)) {
+        DWORD written = 0;
+        WriteFile(file, line, static_cast<DWORD>(size), &written, nullptr);
+    }
+    CloseHandle(file);
+}
 
 bool IsLaunchBuild() {
     wchar_t image[MAX_PATH]{};
@@ -85,6 +112,8 @@ private:
     HINSTANCE module_ = nullptr;
     bool mounted_ = false;
     bool frameRegistered_ = false;
+    std::atomic<bool> loggedWindow_{false};
+    std::atomic<bool> loggedFrame_{false};
     std::atomic<bool> noPause_{false};
     std::atomic<bool> scanRequested_{false};
     std::mutex actorsMutex_;
@@ -96,23 +125,34 @@ private:
 };
 
 void LegacyMenu::Init() {
-    if (!IsLaunchBuild())
+    WriteLog("LegacyModMenu Init", ERROR_SUCCESS, true);
+    if (!IsLaunchBuild()) {
+        WriteLog("Version check failed. Expected executable file version 3.10.0.0");
         return;
+    }
 
+    WriteLog("Executable version accepted");
     mounted_ = true;
     Hooks::ZApplicationEngineWin32_MainWindowProc->AddDetour(this, &LegacyMenu::GameWindow);
     Hooks::GetApplicationOptionBool->AddDetour(this, &LegacyMenu::AppOption);
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &LegacyMenu::SceneLoad);
+    WriteLog("Detours registered with the SDK");
 }
 
 void LegacyMenu::OnEngineInitialized() {
-    if (!mounted_ || frameRegistered_ || !Globals::GameLoopManager)
+    WriteLog("SDK called OnEngineInitialized");
+    if (!mounted_ || frameRegistered_)
         return;
+    if (!Globals::GameLoopManager) {
+        WriteLog("GameLoopManager unavailable");
+        return;
+    }
 
     const ZMemberDelegate<LegacyMenu, void(const SGameUpdateEvent&)> delegate(this, &LegacyMenu::OnFrame);
     Hooks::ZGameLoopManager_RegisterFrameUpdate->Call(
         Globals::GameLoopManager, delegate, 0, EUpdateMode::eUpdatePlayMode);
     frameRegistered_ = true;
+    WriteLog("Requested gameplay frame callback");
 }
 
 LegacyMenu::~LegacyMenu() {
@@ -137,7 +177,10 @@ LegacyMenu::~LegacyMenu() {
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, LRESULT, GameWindow,
     ZApplicationEngineWin32*, HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (!loggedWindow_.exchange(true, std::memory_order_relaxed))
+        WriteLog("Game window hook received its first message");
     if (message == WM_KEYUP && wParam == VK_F7) {
+        WriteLog("Game window received F7");
         Toggle(window);
         return HookResult<LRESULT>(HookAction::Return(), 0);
     }
@@ -169,6 +212,8 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
 }
 
 void LegacyMenu::OnFrame(const SGameUpdateEvent&) {
+    if (!loggedFrame_.exchange(true, std::memory_order_relaxed))
+        WriteLog("First gameplay frame callback received");
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     {
@@ -221,8 +266,10 @@ void LegacyMenu::Toggle(HWND owner) {
         if (!module_) {
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&LegacyMenu::PanelProc), &module_))
+                reinterpret_cast<LPCWSTR>(&LegacyMenu::PanelProc), &module_)) {
+                WriteLog("GetModuleHandleExW failed", GetLastError());
                 return;
+            }
 
             WNDCLASSW cls{};
             cls.lpfnWndProc = &LegacyMenu::PanelProc;
@@ -231,6 +278,7 @@ void LegacyMenu::Toggle(HWND owner) {
             cls.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
             cls.lpszClassName = WindowClass;
             if (!RegisterClassW(&cls)) {
+                WriteLog("RegisterClassW failed", GetLastError());
                 module_ = nullptr;
                 return;
             }
@@ -241,8 +289,11 @@ void LegacyMenu::Toggle(HWND owner) {
         panel_ = CreateWindowExW(WS_EX_TOOLWINDOW, WindowClass, L"HITMAN 3 Legacy Mod Menu",
             WS_POPUP | WS_CAPTION | WS_SYSMENU, ownerRect.left + 48, ownerRect.top + 60,
             548, 408, owner, nullptr, module_, this);
-        if (!panel_)
+        if (!panel_) {
+            WriteLog("CreateWindowExW failed", GetLastError());
             return;
+        }
+        WriteLog("Panel window created");
     }
 
     if (IsWindowVisible(panel_)) {
@@ -251,7 +302,9 @@ void LegacyMenu::Toggle(HWND owner) {
     } else {
         scanRequested_ = true;
         ShowWindow(panel_, SW_SHOWNOACTIVATE);
-        SetWindowPos(panel_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!SetWindowPos(panel_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+            WriteLog("SetWindowPos failed", GetLastError());
+        WriteLog(IsWindowVisible(panel_) ? "Panel window is visible" : "Panel window is hidden");
     }
 }
 
