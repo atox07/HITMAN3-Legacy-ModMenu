@@ -1,0 +1,45 @@
+name: Build mod DLL
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout mod
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout ZHMModSDK v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: OrfeasZ/ZHMModSDK
+          ref: 56fe4e971b7e358af6e2c6f053661b2ebacc6514
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+      - name: Build
+        run: cmake --build build --config RelWithDebInfo --target LegacyModMenu --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dll = 'build/package/Retail/mods/LegacyModMenu.dll'
+          if (!(Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing $dll" }
+          Copy-Item README.md, LICENSE -Destination 'build/package'
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: HITMAN3-Legacy-ModMenu-x64
+          path: build/package/
+          if-no-files-found: error
