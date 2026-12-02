@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <Windows.h>
-#include <CommCtrl.h>
+#include <imgui.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -16,17 +17,12 @@
 #include "Functions.h"
 #include "Globals.h"
 #include "IPluginInterface.h"
+#include "Overlay.h"
+#include "Player.h"
 #include "SGameUpdateEvent.h"
 #include "ZActor.h"
 
 namespace {
-constexpr wchar_t WindowClass[] = L"Hitman3LegacyModMenu";
-constexpr int ActorListId = 100;
-constexpr int RefreshId = 101;
-constexpr int WakeId = 102;
-constexpr int NoPauseId = 103;
-constexpr UINT_PTR RefreshTimer = 1;
-
 void WriteLog(const char* message, DWORD error = ERROR_SUCCESS, bool reset = false) noexcept {
     constexpr wchar_t name[] = L"HITMAN3-LegacyModMenu.log";
     wchar_t path[MAX_PATH]{};
@@ -99,30 +95,23 @@ private:
     DEFINE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString&, bool)
     DEFINE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&)
 
-    static LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
-    static LRESULT CALLBACK ControlProc(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
-        UINT_PTR subclass, DWORD_PTR context);
-    void Toggle(HWND owner);
-    void RefreshList();
-    void WakeSelection();
+    void Draw();
+    void DrawActors();
     void OnFrame(const SGameUpdateEvent& event);
 
-    HWND panel_ = nullptr;
-    HWND list_ = nullptr;
-    HWND status_ = nullptr;
-    HINSTANCE module_ = nullptr;
     bool mounted_ = false;
+    bool overlay_ = false;
+    bool player_ = false;
     bool frameRegistered_ = false;
-    std::atomic<bool> loggedWindow_{false};
     std::atomic<bool> loggedFrame_{false};
     std::atomic<bool> noPause_{false};
-    std::atomic<bool> scanRequested_{false};
+    std::atomic<bool> scanRequested_{true};
     std::mutex actorsMutex_;
     std::vector<ActorRow> actors_;
-    std::vector<ActorRow> displayed_;
     std::optional<ActorRow> wake_;
     unsigned revision_ = 0;
     unsigned displayedRevision_ = 0;
+    int selected_ = -1;
 };
 
 void LegacyMenu::Init() {
@@ -132,34 +121,36 @@ void LegacyMenu::Init() {
         return;
     }
 
-    WriteLog("Executable version accepted");
     mounted_ = true;
+    overlay_ = Overlay::Start([](void* context) {
+        static_cast<LegacyMenu*>(context)->Draw();
+    }, this);
+    player_ = overlay_ && Player::Start();
+    WriteLog(overlay_ ? "DXGI factory hooks installed" : "DXGI factory hooks unavailable");
+    WriteLog(player_ ? "Native player hooks installed" : "Native player hooks unavailable");
+
     Hooks::ZApplicationEngineWin32_MainWindowProc->AddDetour(this, &LegacyMenu::GameWindow);
     Hooks::GetApplicationOptionBool->AddDetour(this, &LegacyMenu::AppOption);
     Hooks::ZEntitySceneContext_LoadScene->AddDetour(this, &LegacyMenu::SceneLoad);
-    WriteLog("Detours registered with the SDK");
 }
 
 void LegacyMenu::OnEngineInitialized() {
     WriteLog("SDK called OnEngineInitialized");
-    if (!mounted_ || frameRegistered_)
+    if (!mounted_ || frameRegistered_ || !Globals::GameLoopManager)
         return;
-    if (!Globals::GameLoopManager) {
-        WriteLog("GameLoopManager unavailable");
-        return;
-    }
 
     const ZMemberDelegate<LegacyMenu, void(const SGameUpdateEvent&)> delegate(this, &LegacyMenu::OnFrame);
     Hooks::ZGameLoopManager_RegisterFrameUpdate->Call(
         Globals::GameLoopManager, delegate, 0, EUpdateMode::eUpdatePlayMode);
     frameRegistered_ = true;
-    WriteLog("Requested gameplay frame callback");
 }
 
 LegacyMenu::~LegacyMenu() {
     if (!mounted_)
         return;
 
+    if (overlay_) Overlay::Stop();
+    if (player_) Player::Stop();
     if (frameRegistered_ && Globals::GameLoopManager) {
         const ZMemberDelegate<LegacyMenu, void(const SGameUpdateEvent&)> delegate(this, &LegacyMenu::OnFrame);
         Hooks::ZGameLoopManager_UnregisterFrameUpdate->Call(
@@ -169,22 +160,13 @@ LegacyMenu::~LegacyMenu() {
     Hooks::ZApplicationEngineWin32_MainWindowProc->RemoveDetoursWithContext(this);
     Hooks::GetApplicationOptionBool->RemoveDetoursWithContext(this);
     Hooks::ZEntitySceneContext_LoadScene->RemoveDetoursWithContext(this);
-
-    if (panel_ && GetWindowThreadProcessId(panel_, nullptr) == GetCurrentThreadId())
-        DestroyWindow(panel_);
-    if (module_)
-        UnregisterClassW(WindowClass, module_);
 }
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, LRESULT, GameWindow,
     ZApplicationEngineWin32*, HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (!loggedWindow_.exchange(true, std::memory_order_relaxed))
-        WriteLog("Game window hook received its first message");
-    if (message == WM_KEYUP && wParam == VK_F7) {
-        WriteLog("Game window received F7");
-        Toggle(window);
+    if (overlay_ && Overlay::Input(window, message, wParam, lParam))
         return HookResult<LRESULT>(HookAction::Return(), 0);
-    }
+
     if (message == WM_ACTIVATEAPP && noPause_.load())
         return HookResult<LRESULT>(HookAction::Return(), DefWindowProcW(window, message, wParam, lParam));
     return HookResult<LRESULT>(HookAction::Continue());
@@ -215,6 +197,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
 void LegacyMenu::OnFrame(const SGameUpdateEvent&) {
     if (!loggedFrame_.exchange(true, std::memory_order_relaxed))
         WriteLog("First gameplay frame callback received");
+    Player::Update();
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     {
@@ -262,172 +245,72 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent&) {
     }
 }
 
-void LegacyMenu::Toggle(HWND owner) {
-    if (!panel_) {
-        if (!module_) {
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(&LegacyMenu::PanelProc), &module_)) {
-                WriteLog("GetModuleHandleExW failed", GetLastError());
-                return;
+void LegacyMenu::Draw() {
+    ImGui::SetNextWindowSize(ImVec2(540, 390), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("HITMAN 3 Legacy Mod Menu")) {
+        ImGui::TextDisabled("F7 / ESC  |  Chiudi");
+        ImGui::Separator();
+        if (ImGui::BeginTabBar("Sections")) {
+            if (ImGui::BeginTabItem("Giocatore")) {
+                const int state = Player::InvincibilityState();
+                bool invincible = state == 1;
+                ImGui::BeginDisabled(state < 0);
+                if (ImGui::Checkbox("Invincibilita", &invincible))
+                    Player::RequestInvincibility(invincible);
+                ImGui::EndDisabled();
+                if (state < 0)
+                    ImGui::TextDisabled(player_ ? "Disponibile durante la missione." : "Build non riconosciuta dai controlli giocatore.");
+
+                bool noPause = noPause_.load();
+                if (ImGui::Checkbox("Continua quando il gioco perde il focus", &noPause))
+                    noPause_.store(noPause);
+                ImGui::EndTabItem();
             }
-
-            WNDCLASSW cls{};
-            cls.lpfnWndProc = &LegacyMenu::PanelProc;
-            cls.hInstance = module_;
-            cls.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-            cls.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-            cls.lpszClassName = WindowClass;
-            if (!RegisterClassW(&cls)) {
-                WriteLog("RegisterClassW failed", GetLastError());
-                module_ = nullptr;
-                return;
+            if (ImGui::BeginTabItem("NPC")) {
+                DrawActors();
+                ImGui::EndTabItem();
             }
+            ImGui::EndTabBar();
         }
-
-        RECT ownerRect{};
-        GetWindowRect(owner, &ownerRect);
-        panel_ = CreateWindowExW(WS_EX_TOOLWINDOW, WindowClass, L"HITMAN 3 Legacy Mod Menu",
-            WS_POPUP | WS_CAPTION | WS_SYSMENU, ownerRect.left + 48, ownerRect.top + 60,
-            548, 408, owner, nullptr, module_, this);
-        if (!panel_) {
-            WriteLog("CreateWindowExW failed", GetLastError());
-            return;
-        }
-        WriteLog("Panel window created");
     }
-
-    if (IsWindowVisible(panel_)) {
-        ShowWindow(panel_, SW_HIDE);
-        SetForegroundWindow(owner);
-    } else {
-        scanRequested_ = true;
-        ShowWindow(panel_, SW_SHOWNOACTIVATE);
-        if (!SetWindowPos(panel_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
-            WriteLog("SetWindowPos failed", GetLastError());
-        WriteLog(IsWindowVisible(panel_) ? "Panel window is visible" : "Panel window is hidden");
-    }
+    ImGui::End();
 }
 
-void LegacyMenu::RefreshList() {
-    const LRESULT selection = SendMessageW(list_, LB_GETCURSEL, 0, 0);
-    ZActor* selected = selection != LB_ERR && static_cast<size_t>(selection) < displayed_.size()
-        ? displayed_[static_cast<size_t>(selection)].actor : nullptr;
-    {
-        std::lock_guard lock(actorsMutex_);
-        if (displayedRevision_ == revision_)
-            return;
-        displayedRevision_ = revision_;
-        displayed_ = actors_;
-    }
-
-    SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(list_, LB_RESETCONTENT, 0, 0);
-    for (const ActorRow& row : displayed_) {
-        const LRESULT index = SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.label));
-        if (row.actor == selected && index >= 0)
-            SendMessageW(list_, LB_SETCURSEL, static_cast<WPARAM>(index), 0);
-    }
-    SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(list_, nullptr, TRUE);
-
-    wchar_t message[96]{};
-    swprintf_s(message, L"NPCs in latest snapshot: %zu", displayed_.size());
-    SetWindowTextW(status_, message);
-}
-
-void LegacyMenu::WakeSelection() {
-    const LRESULT selection = SendMessageW(list_, LB_GETCURSEL, 0, 0);
-    if (selection == LB_ERR || static_cast<size_t>(selection) >= displayed_.size()
-        || !displayed_[static_cast<size_t>(selection)].pacified) {
-        SetWindowTextW(status_, L"Select an unconscious NPC first.");
-        return;
-    }
+void LegacyMenu::DrawActors() {
+    if (ImGui::Button("Aggiorna elenco"))
+        scanRequested_.store(true);
 
     std::lock_guard lock(actorsMutex_);
-    if (revision_ != displayedRevision_) {
-        SetWindowTextW(status_, L"NPC list changed. Select the NPC again.");
-        return;
-    }
-    wake_ = displayed_[static_cast<size_t>(selection)];
-    SetWindowTextW(status_, L"Queued for the next gameplay frame.");
-}
-
-LRESULT CALLBACK LegacyMenu::ControlProc(HWND control, UINT message, WPARAM wParam, LPARAM lParam,
-        UINT_PTR subclass, DWORD_PTR) {
-    if (message == WM_KEYUP && (wParam == VK_F7 || wParam == VK_ESCAPE))
-        return SendMessageW(GetParent(control), message, wParam, lParam);
-    if (message == WM_NCDESTROY)
-        RemoveWindowSubclass(control, &LegacyMenu::ControlProc, subclass);
-    return DefSubclassProc(control, message, wParam, lParam);
-}
-
-LRESULT CALLBACK LegacyMenu::PanelProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_NCCREATE) {
-        const auto* data = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(data->lpCreateParams));
+    if (displayedRevision_ != revision_) {
+        selected_ = -1;
+        displayedRevision_ = revision_;
     }
 
-    auto* menu = reinterpret_cast<LegacyMenu*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    if (!menu)
-        return DefWindowProcW(window, message, wParam, lParam);
+    ImGui::SameLine();
+    const bool valid = selected_ >= 0 && static_cast<size_t>(selected_) < actors_.size()
+        && actors_[static_cast<size_t>(selected_)].pacified;
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Risveglia NPC") && valid)
+        wake_ = actors_[static_cast<size_t>(selected_)];
+    ImGui::EndDisabled();
 
-    switch (message) {
-    case WM_CREATE: {
-        const auto control = [&](const wchar_t* type, const wchar_t* label, DWORD style,
-                                 int x, int y, int width, int height, int id) {
-            HWND child = CreateWindowExW(0, type, label, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
-                window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), menu->module_, nullptr);
-            if (id != 0 && child)
-                SetWindowSubclass(child, &LegacyMenu::ControlProc, 1, 0);
-            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-            return child;
-        };
-        control(L"STATIC", L"Mission NPCs", 0, 14, 14, 490, 20, 0);
-        menu->list_ = control(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOINTEGRALHEIGHT,
-            14, 39, 505, 228, ActorListId);
-        control(L"BUTTON", L"Refresh NPCs", BS_PUSHBUTTON, 14, 280, 114, 28, RefreshId);
-        control(L"BUTTON", L"Wake selected NPC", BS_PUSHBUTTON, 138, 280, 152, 28, WakeId);
-        control(L"BUTTON", L"Keep game running on focus loss", BS_AUTOCHECKBOX, 14, 320, 300, 22, NoPauseId);
-        menu->status_ = control(L"STATIC", L"Enter a mission to list its NPCs.", 0, 14, 350, 505, 22, 0);
-        SetTimer(window, RefreshTimer, 200, nullptr);
-        return 0;
-    }
-    case WM_COMMAND:
-        if (HIWORD(wParam) == BN_CLICKED) {
-            switch (LOWORD(wParam)) {
-            case RefreshId:
-                menu->scanRequested_ = true;
-                SetWindowTextW(menu->status_, L"Waiting for a gameplay frame...");
-                return 0;
-            case WakeId:
-                menu->WakeSelection();
-                return 0;
-            case NoPauseId:
-                menu->noPause_ = IsDlgButtonChecked(window, NoPauseId) == BST_CHECKED;
-                return 0;
+    if (ImGui::BeginChild("Actors", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(actors_.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                char label[1024]{};
+                WideCharToMultiByte(CP_UTF8, 0, actors_[static_cast<size_t>(i)].label,
+                    -1, label, static_cast<int>(std::size(label)), nullptr, nullptr);
+                ImGui::PushID(i);
+                if (ImGui::Selectable(label, selected_ == i))
+                    selected_ = i;
+                ImGui::PopID();
             }
         }
-        break;
-    case WM_TIMER:
-        if (wParam == RefreshTimer && IsWindowVisible(window))
-            menu->RefreshList();
-        return 0;
-    case WM_KEYUP:
-        if (wParam == VK_F7 || wParam == VK_ESCAPE) {
-            menu->Toggle(GetWindow(window, GW_OWNER));
-            return 0;
-        }
-        break;
-    case WM_CLOSE:
-        menu->Toggle(GetWindow(window, GW_OWNER));
-        return 0;
-    case WM_DESTROY:
-        KillTimer(window, RefreshTimer);
-        menu->panel_ = nullptr;
-        return 0;
     }
-    return DefWindowProcW(window, message, wParam, lParam);
+    ImGui::EndChild();
 }
 
 DEFINE_ZHM_PLUGIN(LegacyMenu)

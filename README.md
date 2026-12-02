@@ -2,14 +2,15 @@
 
 An offline plugin for the Windows x64 launch build of HITMAN 3 (3.10.0.0), targeting [ZHMModSDK v1.0.0](https://github.com/OrfeasZ/ZHMModSDK/releases/tag/v1.0.0).
 
-## First build
+## In-game menu
 
-- F7 toggles a window owned by the game. Use windowed or borderless mode so Windows can display it over the game.
+- **F7** opens or closes the DirectX 12 overlay. **Esc** closes it.
+- The **Giocatore** tab includes an invincibility toggle backed by the native `ZHitman5` setter. It becomes available when the matching player object has been captured in a mission.
 - In a mission, the panel lists active NPC entries, their state and their character set and outfit variation numbers.
 - Select an unconscious NPC to wake them on the next gameplay frame. Hidden bodies and NPCs being dragged or dumped are skipped.
 - An optional toggle suppresses the game's focus-loss pause.
 
-Player invincibility, guard invisibility, noclip, inventory grants, player model swaps and copying an NPC's exact disguise are pending. The 2022 SDK signatures for player lookup, outfit equip and item creation did not match the 3.10.0.0 executable that was inspected.
+Guard invisibility, noclip, inventory grants, player model swaps and copying an NPC's exact disguise are pending. The 2022 SDK signatures for player lookup, outfit equip and item creation did not match the 3.10.0.0 executable that was inspected.
 
 ## Build and install
 
@@ -24,4 +25,4 @@ Open `%TEMP%\HITMAN3-LegacyLoader.log` to see where the proxy looks for the SDK 
 
 Open `%TEMP%\HITMAN3-LegacyModMenu.log` to see plugin initialization, F7 events and panel creation. This file is reset when the SDK calls the plugin's initialization hook.
 
-The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.
+The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The overlay uses Dear ImGui, with its license included in the artifact. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.

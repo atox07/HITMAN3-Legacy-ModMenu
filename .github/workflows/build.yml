@@ -24,6 +24,14 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Checkout Dear ImGui v1.91.9b
+        uses: actions/checkout@v4
+        with:
+          repository: ocornut/imgui
+          ref: f5befd2d29e66809cd1110a152e375a7f1981f06
+          path: imgui
+          persist-credentials: false
+
       - name: Enable loader diagnostics
         run: git -C upstream apply --ignore-space-change --whitespace=nowarn ../patches/loader-diagnostics.patch
 
@@ -42,6 +50,7 @@ jobs:
             }
           }
           Copy-Item README.md, LICENSE -Destination 'build/package'
+          Copy-Item imgui/LICENSE.txt -Destination 'build/package/LICENSE-ImGui.txt'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4

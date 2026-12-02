@@ -27,7 +27,23 @@ set_property(TARGET ZHMModSDK DirectInputProxy PROPERTY
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/package/Retail>"
 )
 
-add_library(LegacyModMenu SHARED src/LegacyMenu.cpp)
+set(IMGUI_ROOT "${CMAKE_SOURCE_DIR}/imgui" CACHE PATH "Dear ImGui v1.91.9b checkout")
+if(NOT EXISTS "${IMGUI_ROOT}/backends/imgui_impl_dx12.cpp")
+    message(FATAL_ERROR "Set IMGUI_ROOT to the Dear ImGui v1.91.9b checkout.")
+endif()
+
+add_library(LegacyModMenu SHARED
+    src/LegacyMenu.cpp
+    src/Overlay.cpp
+    src/Player.cpp
+    "${IMGUI_ROOT}/imgui.cpp"
+    "${IMGUI_ROOT}/imgui_draw.cpp"
+    "${IMGUI_ROOT}/imgui_tables.cpp"
+    "${IMGUI_ROOT}/imgui_widgets.cpp"
+    "${IMGUI_ROOT}/backends/imgui_impl_win32.cpp"
+    "${IMGUI_ROOT}/backends/imgui_impl_dx12.cpp"
+)
+target_include_directories(LegacyModMenu PRIVATE "${IMGUI_ROOT}" "${IMGUI_ROOT}/backends")
 set_target_properties(LegacyModMenu PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED YES
@@ -39,7 +55,7 @@ set_property(TARGET LegacyModMenu ZHMModSDK DirectInputProxy ZHMGlacierSDK spdlo
 )
 
 target_compile_definitions(LegacyModMenu PRIVATE UNICODE _UNICODE)
-target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK user32 gdi32 comctl32 version)
+target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK minhook user32 gdi32 version d3d12 dxgi d3dcompiler dwmapi)
 
 # The package needs both the plugin and the DirectInput proxy.
 add_custom_target(LegacyPackage)
