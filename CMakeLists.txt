@@ -10,6 +10,10 @@ if(NOT EXISTS "${ZHM_SDK_ROOT}/ZHMModSDK/Include/IPluginInterface.h")
     message(FATAL_ERROR "Set ZHM_SDK_ROOT to a recursive checkout of ZHMModSDK v1.0.0.")
 endif()
 
+# HITMAN 3 can load a pre-17.10 MSVCP140.dll from Retail.
+# Initialize mutexes through the runtime so its native lock state is valid.
+add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR>)
+
 # Use the same libraries as the v1.0.0 sample mods.
 add_subdirectory("${ZHM_SDK_ROOT}/External/spdlog" sdk/spdlog EXCLUDE_FROM_ALL)
 add_subdirectory("${ZHM_SDK_ROOT}/External/minhook" sdk/minhook EXCLUDE_FROM_ALL)
