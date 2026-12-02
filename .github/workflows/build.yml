@@ -51,6 +51,7 @@ jobs:
           }
           Copy-Item README.md, LICENSE -Destination 'build/package'
           Copy-Item imgui/LICENSE.txt -Destination 'build/package/LICENSE-ImGui.txt'
+          Copy-Item build/_deps/nlohmann_json-src/LICENSE.MIT -Destination 'build/package/LICENSE-nlohmann-json.txt'
 
       - name: Upload DLL
         uses: actions/upload-artifact@v4

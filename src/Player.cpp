@@ -327,6 +327,14 @@ void Player::Update(float delta, bool controls) {
     UpdateControls(static_cast<std::uint8_t*>(activePlayer), delta, controls);
 }
 
+bool Player::WithCurrent(void (*action)(void*, void*), void* context) {
+    std::lock_guard lock(playerMutex);
+    if (!activePlayer || *static_cast<void**>(activePlayer) != expectedVtable)
+        return false;
+    action(activePlayer, context);
+    return true;
+}
+
 int Player::InvincibilityState() {
     return state.load();
 }

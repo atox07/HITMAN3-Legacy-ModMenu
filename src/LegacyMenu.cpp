@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <filesystem>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -21,6 +24,10 @@
 #include "Player.h"
 #include "SGameUpdateEvent.h"
 #include "ZActor.h"
+#include "hitman-catalog.hpp"
+#include "hitman-disguise-hooks.hpp"
+#include "hitman-guard-visibility.hpp"
+#include "hitman-world-items.hpp"
 
 namespace {
 void WriteLog(const char* message, DWORD error = ERROR_SUCCESS, bool reset = false) noexcept {
@@ -81,6 +88,19 @@ struct ActorRow {
     bool pacified;
     wchar_t label[256];
 };
+
+std::vector<LegacyCatalog::Item> LoadInstalledCatalog() {
+    wchar_t image[32768]{};
+    const auto copied = GetModuleFileNameW(nullptr, image, static_cast<DWORD>(std::size(image)));
+    if (!copied || copied >= std::size(image))
+        throw std::runtime_error("Percorso di HITMAN 3 non disponibile");
+    return LegacyCatalog::Load(std::filesystem::path(image).parent_path().parent_path() / L"Runtime");
+}
+
+struct ItemRequest {
+    LegacyInventory::Guid id;
+    bool placeInWorld;
+};
 }
 
 class LegacyMenu final : public IPluginInterface {
@@ -97,6 +117,7 @@ private:
 
     void Draw();
     void DrawActors();
+    void DrawInventory();
     void OnFrame(const SGameUpdateEvent& event);
 
     bool mounted_ = false;
@@ -109,6 +130,21 @@ private:
     std::mutex actorsMutex_;
     std::vector<ActorRow> actors_;
     std::optional<ActorRow> wake_;
+    std::optional<ActorRow> model_;
+    std::mutex inventoryMutex_;
+    std::vector<ItemRequest> itemRequests_;
+    std::future<std::vector<LegacyCatalog::Item>> catalogLoad_;
+    std::vector<LegacyCatalog::Item> catalog_;
+    std::string catalogError_;
+    ImGuiTextFilter itemFilter_;
+    int itemSelected_ = -1;
+    bool catalogStarted_ = false;
+    bool disguiseHooks_ = false;
+    bool visibilityAvailable_ = false;
+    LegacyInventory::Binding inventory_;
+    std::atomic<bool> inMission_{false};
+    std::atomic<int> inventoryResult_{0};
+    std::atomic<int> modelResult_{0};
     unsigned revision_ = 0;
     unsigned displayedRevision_ = 0;
     int selected_ = -1;
@@ -126,6 +162,23 @@ void LegacyMenu::Init() {
         static_cast<LegacyMenu*>(context)->Draw();
     }, this);
     player_ = overlay_ && Player::Start();
+    if (player_) {
+        auto* base = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* image = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        const auto size = image->OptionalHeader.SizeOfImage;
+        disguiseHooks_ = LegacyDisguise::Install(base, size, [](void* actor) {
+            auto* npc = static_cast<ZActor*>(actor);
+            return npc->IsDead() || npc->IsPacified();
+        });
+        visibilityAvailable_ = LegacyGuardVisibility::Bind(base, size);
+        inventory_ = LegacyInventory::Bind(base, size);
+        LegacyWorldItems::binding = LegacyWorldItems::Bind(base, size);
+        WriteLog(disguiseHooks_ ? "Native model and disguise hooks installed" : "Model and disguise signatures did not match");
+        WriteLog(visibilityAvailable_ ? "Native AI visibility toggle available" : "AI visibility signatures did not match");
+        WriteLog(inventory_.request ? "Native inventory request available" : "Inventory signatures did not match");
+        WriteLog(LegacyWorldItems::binding.request ? "Native world item request available" : "World item signatures did not match");
+    }
     WriteLog(overlay_ ? "DXGI factory hooks installed" : "DXGI factory hooks unavailable");
     WriteLog(player_ ? "Native player hooks installed" : "Native player hooks unavailable");
 
@@ -150,6 +203,8 @@ LegacyMenu::~LegacyMenu() {
         return;
 
     if (overlay_) Overlay::Stop();
+    if (disguiseHooks_) LegacyDisguise::Stop();
+    LegacyGuardVisibility::Update(false);
     if (player_) Player::Stop();
     if (frameRegistered_ && Globals::GameLoopManager) {
         const ZMemberDelegate<LegacyMenu, void(const SGameUpdateEvent&)> delegate(this, &LegacyMenu::OnFrame);
@@ -185,10 +240,21 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString& name, bool) {
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&) {
     Player::RequestNoclip(false);
+    inMission_.store(false);
+    LegacyGuardVisibility::requested.store(false);
+    LegacyGuardVisibility::Update(false);
+    LegacyWorldItems::SceneChanged();
+    inventoryResult_.store(0);
+    modelResult_.store(0);
+    {
+        std::lock_guard lock(inventoryMutex_);
+        itemRequests_.clear();
+    }
     {
         std::lock_guard lock(actorsMutex_);
         actors_.clear();
         wake_.reset();
+        model_.reset();
         ++revision_;
     }
     scanRequested_ = true;
@@ -199,18 +265,58 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     if (!loggedFrame_.exchange(true, std::memory_order_relaxed))
         WriteLog("First gameplay frame callback received");
     Player::Update(static_cast<float>(event.m_GameTimeDelta.ToSeconds()), Overlay::GameInputAvailable());
+    std::vector<ItemRequest> itemRequests;
+    {
+        std::lock_guard lock(inventoryMutex_);
+        itemRequests.swap(itemRequests_);
+    }
+    struct ItemFrame {
+        LegacyMenu& menu;
+        const std::vector<ItemRequest>& requests;
+    } frame{*this, itemRequests};
+    const bool ready = Player::WithCurrent([](void* player, void* context) {
+        const auto& frame = *static_cast<ItemFrame*>(context);
+        for (const auto& request : frame.requests) {
+            if (request.placeInWorld) {
+                if (!LegacyWorldItems::Queue(player, request.id))
+                    LegacyWorldItems::lastSpawn.store(-1);
+            } else {
+                frame.menu.inventoryResult_.store(LegacyInventory::Queue(frame.menu.inventory_, player, request.id) ? 1 : -1);
+            }
+        }
+    }, &frame);
+    inMission_.store(ready);
+    LegacyGuardVisibility::Update(ready);
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
+    std::optional<ActorRow> model;
     {
         std::lock_guard lock(actorsMutex_);
         request.swap(wake_);
+        model.swap(model_);
     }
-    if ((!scan && !request) || !Globals::ActorManager || !Globals::NextActorId)
+    if ((!scan && !request && !model) || !Globals::ActorManager || !Globals::NextActorId)
         return;
 
     auto& active = Globals::ActorManager->m_aActiveActors;
     const unsigned count = (std::min)(static_cast<unsigned>(*Globals::NextActorId),
         static_cast<unsigned>(sizeof(active) / sizeof(active[0])));
+    if (model) {
+        modelResult_.store(-1);
+        if (model->index < count) {
+            const auto& current = active[model->index];
+            if (current.m_pInterfaceRef == model->actor && current.m_ref.m_pEntity == model->entity) {
+                struct ModelFrame {
+                    LegacyMenu& menu;
+                    ZActor* actor;
+                } frame{*this, model->actor};
+                Player::WithCurrent([](void* player, void* context) {
+                    const auto& frame = *static_cast<ModelFrame*>(context);
+                    frame.menu.modelResult_.store(LegacyDisguise::ChangePlayerModel(player, frame.actor) ? 1 : -1);
+                }, &frame);
+            }
+        }
+    }
     if (request && request->index < count) {
         auto& current = active[request->index];
         auto* actor = current.m_pInterfaceRef;
@@ -279,6 +385,18 @@ void LegacyMenu::Draw() {
                 if (noclip)
                     ImGui::TextDisabled("Chiudi F7. WASD, Spazio, Ctrl. Shift accelera.");
 
+                ImGui::BeginDisabled(!visibilityAvailable_ || !inMission_.load());
+                bool invisible = LegacyGuardVisibility::requested.load();
+                if (ImGui::Checkbox("L'IA ignora 47", &invisible))
+                    LegacyGuardVisibility::requested.store(invisible);
+                ImGui::EndDisabled();
+
+                ImGui::BeginDisabled(!disguiseHooks_);
+                bool exactDisguise = LegacyDisguise::enabled.load();
+                if (ImGui::Checkbox("Travestiti con l'aspetto esatto dell'NPC", &exactDisguise))
+                    LegacyDisguise::enabled.store(exactDisguise);
+                ImGui::EndDisabled();
+
                 bool noPause = noPause_.load();
                 if (ImGui::Checkbox("Continua quando il gioco perde il focus", &noPause))
                     noPause_.store(noPause);
@@ -286,6 +404,10 @@ void LegacyMenu::Draw() {
             }
             if (ImGui::BeginTabItem("NPC")) {
                 DrawActors();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Inventario")) {
+                DrawInventory();
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();
@@ -312,6 +434,16 @@ void LegacyMenu::DrawActors() {
         wake_ = actors_[static_cast<size_t>(selected_)];
     ImGui::EndDisabled();
 
+    ImGui::SameLine();
+    const bool canChange = disguiseHooks_ && inMission_.load() && selected_ >= 0
+        && static_cast<size_t>(selected_) < actors_.size();
+    ImGui::BeginDisabled(!canChange);
+    if (ImGui::Button("Usa modello NPC") && canChange)
+        model_ = actors_[static_cast<size_t>(selected_)];
+    ImGui::EndDisabled();
+    if (modelResult_.load() < 0)
+        ImGui::TextDisabled("Modello non disponibile per questo NPC.");
+
     if (ImGui::BeginChild("Actors", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
         ImGuiListClipper clipper;
         clipper.Begin(static_cast<int>(actors_.size()));
@@ -325,6 +457,74 @@ void LegacyMenu::DrawActors() {
                     selected_ = i;
                 ImGui::PopID();
             }
+        }
+    }
+    ImGui::EndChild();
+}
+
+void LegacyMenu::DrawInventory() {
+    if (!catalogStarted_) {
+        catalogStarted_ = true;
+        try {
+            catalogLoad_ = std::async(std::launch::async, &LoadInstalledCatalog);
+        } catch (const std::exception& error) {
+            catalogError_ = error.what();
+        }
+    }
+    if (catalogLoad_.valid()) {
+        if (catalogLoad_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            ImGui::TextUnformatted("Caricamento del catalogo oggetti...");
+            return;
+        }
+        try {
+            catalog_ = catalogLoad_.get();
+        } catch (const std::exception& error) {
+            catalogError_ = error.what();
+        }
+    }
+    if (!catalogError_.empty()) {
+        ImGui::TextWrapped("%s", catalogError_.c_str());
+        return;
+    }
+
+    itemFilter_.Draw("Cerca nome, tipo o ID", 265.f);
+    const bool selected = itemSelected_ >= 0 && static_cast<std::size_t>(itemSelected_) < catalog_.size();
+    const auto request = [&](bool placeInWorld) {
+        std::lock_guard lock(inventoryMutex_);
+        if (itemRequests_.size() < 16)
+            itemRequests_.push_back({catalog_[itemSelected_].guid, placeInWorld});
+    };
+    ImGui::BeginDisabled(!selected || !inMission_.load() || !inventory_.request);
+    if (ImGui::Button("Aggiungi all'inventario"))
+        request(false);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!selected || !inMission_.load() || !LegacyWorldItems::binding.request);
+    if (ImGui::Button("Genera a terra"))
+        request(true);
+    ImGui::EndDisabled();
+    const int inventoryResult = inventoryResult_.load();
+    if (inventoryResult != 0)
+        ImGui::TextDisabled(inventoryResult == 1 ? "Richiesta inventario accettata." : "Richiesta inventario rifiutata.");
+    const int spawnResult = LegacyWorldItems::lastSpawn.load();
+    if (spawnResult != 0)
+        ImGui::TextDisabled(spawnResult < 0 ? "Oggetto a terra non disponibile."
+            : spawnResult == 1 ? "Creazione oggetto in corso." : "Oggetto posizionato.");
+
+    if (ImGui::BeginChild("Items", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
+        for (int i = 0; i < static_cast<int>(catalog_.size()); ++i) {
+            const auto& item = catalog_[i];
+            if (itemFilter_.IsActive()) {
+                const auto searchable = item.title + ' ' + item.type + ' ' + item.id;
+                if (!itemFilter_.PassFilter(searchable.c_str()))
+                    continue;
+            }
+            ImGui::PushID(i);
+            if (ImGui::Selectable(item.title.c_str(), itemSelected_ == i))
+                itemSelected_ = i;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\n%s", item.type.c_str(), item.id.c_str());
+            ImGui::PopID();
         }
     }
     ImGui::EndChild();

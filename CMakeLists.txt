@@ -32,6 +32,14 @@ if(NOT EXISTS "${IMGUI_ROOT}/backends/imgui_impl_dx12.cpp")
     message(FATAL_ERROR "Set IMGUI_ROOT to the Dear ImGui v1.91.9b checkout.")
 endif()
 
+include(FetchContent)
+set(JSON_BuildTests OFF CACHE INTERNAL "")
+FetchContent_Declare(nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG 55f93686c01528224f448c19128836e7df245f72
+)
+FetchContent_MakeAvailable(nlohmann_json)
+
 add_library(LegacyModMenu SHARED
     src/LegacyMenu.cpp
     src/Overlay.cpp
@@ -54,8 +62,9 @@ set_property(TARGET LegacyModMenu ZHMModSDK DirectInputProxy ZHMGlacierSDK spdlo
     PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
 )
 
-target_compile_definitions(LegacyModMenu PRIVATE UNICODE _UNICODE)
-target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK minhook user32 gdi32 version d3d12 dxgi d3dcompiler dwmapi)
+target_compile_definitions(LegacyModMenu PRIVATE UNICODE _UNICODE NOMINMAX)
+target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK minhook nlohmann_json::nlohmann_json
+    user32 gdi32 version d3d12 dxgi d3dcompiler dwmapi)
 
 # The package needs both the plugin and the DirectInput proxy.
 add_custom_target(LegacyPackage)

@@ -12,7 +12,10 @@ An offline plugin for the Windows x64 launch build of HITMAN 3 (3.10.0.0), targe
 - Select an unconscious NPC to wake them on the next gameplay frame. Hidden bodies and NPCs being dragged or dumped are skipped.
 - An optional toggle suppresses the game's focus-loss pause.
 
-Guard invisibility, inventory grants, player model swaps and copying an NPC's exact disguise are pending. The 2022 SDK signatures for player lookup, outfit equip and item creation did not match the 3.10.0.0 executable that was inspected.
+- **L’IA ignora 47** enables the launch build’s AI visibility flag for 47 until it is switched off or the mission changes.
+- **Travestiti con l’aspetto esatto dell’NPC** uses the NPC variant when taking clothes through the game’s interaction. It also checks eligible bodies whose outfit normally lacks a variant for 47.
+- **Usa modello NPC** in the **NPC** tab copies the selected NPC’s appearance while retaining 47’s current disguise role.
+- **Inventario** reads the catalogue from the installed game’s `Runtime` packages. Search by name, type or ID, then choose **Aggiungi all’inventario** or **Genera a terra**. The engine can reject internal entries that lack a usable item resource.
 
 ## Build and install
 
@@ -27,4 +30,4 @@ Open `%TEMP%\HITMAN3-LegacyLoader.log` to see where the proxy looks for the SDK 
 
 Open `%TEMP%\HITMAN3-LegacyModMenu.log` to see plugin initialization, F7 events and panel creation. This file is reset when the SDK calls the plugin's initialization hook.
 
-The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The overlay uses Dear ImGui, with its license included in the artifact. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.
+The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The overlay uses Dear ImGui and the item catalogue uses JSON for Modern C++. Both licenses are included in the artifact. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.
