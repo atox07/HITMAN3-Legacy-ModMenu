@@ -36,3 +36,7 @@ set_property(TARGET LegacyModMenu ZHMModSDK DirectInputProxy ZHMGlacierSDK spdlo
 
 target_compile_definitions(LegacyModMenu PRIVATE UNICODE _UNICODE)
 target_link_libraries(LegacyModMenu PRIVATE ZHMModSDK user32 gdi32 comctl32 version)
+
+# The package needs both the plugin and the DirectInput proxy.
+add_custom_target(LegacyPackage)
+add_dependencies(LegacyPackage LegacyModMenu DirectInputProxy)
