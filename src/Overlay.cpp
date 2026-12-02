@@ -451,3 +451,11 @@ bool Overlay::Input(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         || (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST)
         || message == WM_INPUT;
 }
+
+bool Overlay::GameInputAvailable() {
+    const auto* instance = renderer.load();
+    if (!instance || instance->open.load())
+        return false;
+    const HWND window = instance->window.load();
+    return window && window == GetForegroundWindow();
+}

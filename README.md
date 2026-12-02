@@ -7,11 +7,12 @@ An offline plugin for the Windows x64 launch build of HITMAN 3 (3.10.0.0), targe
 - **F7** opens or closes the DirectX 12 overlay. **Esc** closes it.
 - The **Giocatore** tab includes an invincibility toggle backed by the native `ZHitman5` setter. It becomes available when the matching player object has been captured in a mission.
 - **Munizioni infinite** changes the native limited-ammo flag while active and restores the original flag when switched off.
+- **Noclip** suppresses normal movement and updates the player's world transform. Close the menu to use WASD, Space and Ctrl. Hold Shift to accelerate.
 - In a mission, the panel lists active NPC entries, their state and their character set and outfit variation numbers.
 - Select an unconscious NPC to wake them on the next gameplay frame. Hidden bodies and NPCs being dragged or dumped are skipped.
 - An optional toggle suppresses the game's focus-loss pause.
 
-Guard invisibility, noclip, inventory grants, player model swaps and copying an NPC's exact disguise are pending. The 2022 SDK signatures for player lookup, outfit equip and item creation did not match the 3.10.0.0 executable that was inspected.
+Guard invisibility, inventory grants, player model swaps and copying an NPC's exact disguise are pending. The 2022 SDK signatures for player lookup, outfit equip and item creation did not match the 3.10.0.0 executable that was inspected.
 
 ## Build and install
 

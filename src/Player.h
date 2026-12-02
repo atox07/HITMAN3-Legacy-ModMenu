@@ -4,9 +4,11 @@
 namespace Player {
 bool Start();
 void Stop();
-void Update();
+void Update(float delta, bool controls);
 int InvincibilityState();
 void RequestInvincibility(bool enabled);
 int InfiniteAmmoState();
 void RequestInfiniteAmmo(bool enabled);
+int NoclipState();
+void RequestNoclip(bool enabled);
 }

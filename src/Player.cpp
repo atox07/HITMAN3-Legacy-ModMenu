@@ -4,7 +4,9 @@
 #include <Windows.h>
 #include <MinHook.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,11 +21,20 @@ constexpr std::uintptr_t SetterRva = 0x137a30;
 constexpr std::uintptr_t PrimaryVtableRva = 0x1800408;
 constexpr std::size_t InvincibilityOffset = 0xd38;
 constexpr std::uintptr_t SetFlagsRva = 0x32caa0;
-constexpr std::uintptr_t LimitedAmmoFlagMappingRva = 0x3d4996;
+constexpr std::uintptr_t LimitedAmmoFlagMappingRva = 0x3d4c77;
+constexpr std::uintptr_t MovementFlagMappingRva = 0x3d4c22;
+constexpr std::uintptr_t ReadWorldMatrixRva = 0xbf6810;
+constexpr std::uintptr_t PlayerTransformAccessorRva = 0x2f8350;
+constexpr std::uintptr_t WriteWorldMatrixRva = 0xc0c7d0;
+constexpr std::uintptr_t CameraVtableRva = 0x1812508;
+constexpr std::size_t PlayerSpatialOffset = 0xb8;
+constexpr std::size_t CameraInterfaceOffset = 0x10e0;
+constexpr unsigned SetWorldMatrixSlot = 31;
 constexpr std::size_t MovementFlagsOffset = 0xf68;
 constexpr std::size_t LocomotionFlagsOffset = 0xf70;
 constexpr std::size_t CustomFlagsOffset = 0xf78;
 constexpr std::uint64_t LimitedAmmoFlag = 1ull << 25;
+constexpr std::uint64_t MovementAllowedFlag = 1ull << 16;
 
 // These instructions identify the 3.10.0.0 ZHitman5 constructor and destructor
 // that write the primary MSVC vtable, and the engine's bool property setter.
@@ -48,9 +59,32 @@ constexpr unsigned char SetFlagsCode[] = {
     0x0f, 0x00, 0x00, 0x4c, 0x89, 0x89, 0x78, 0x0f, 0x00, 0x00, 0xc3
 };
 constexpr unsigned char LimitedAmmoFlagMappingCode[] = {
-    0x80, 0x79, 0x3e, 0x00, 0x75, 0x09, 0x48, 0x0f, 0xba, 0xf0, 0x19,
-    0x48, 0x89, 0x41, 0x70
+    0x80, 0x79, 0x6d, 0x00, 0x74, 0x0b, 0x48, 0x81, 0x89, 0x80, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x02
 };
+constexpr unsigned char MovementFlagMappingCode[] = {
+    0x80, 0x79, 0x58, 0x00, 0x74, 0x0b, 0x48, 0x81, 0x89, 0x80, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00
+};
+constexpr unsigned char PlayerTransformAccessorCode[] = {
+    0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x89, 0x98, 0x00, 0x00,
+    0x00, 0x48, 0x8b, 0xda, 0xe8, 0xab, 0xe4, 0x8f, 0x00
+};
+constexpr unsigned char ReadWorldMatrixCode[] = {
+    0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0xf7, 0x41,
+    0x6c, 0x00, 0x00, 0x10, 0x00
+};
+constexpr unsigned char WriteWorldMatrixCode[] = {0xe9, 0xfb, 0xfe, 0xff, 0xff};
+
+struct alignas(16) Matrix {
+    float row[4][4];
+};
+
+using ReadWorldMatrix = Matrix* (*)(void*, Matrix*);
+using WriteWorldMatrix = void (*)(void*, const Matrix*);
+ReadWorldMatrix getWorldMatrix = nullptr;
+WriteWorldMatrix setWorldMatrix = nullptr;
+const void* expectedCameraVtable = nullptr;
 
 using Construct = void* (*)(void*, void*);
 using Destruct = void (*)(void*);
@@ -69,46 +103,128 @@ std::atomic<int> state{-1};
 std::atomic<int> pending{-1};
 std::atomic<int> ammoState{-1};
 std::atomic<int> pendingAmmo{-1};
-bool ammoOverride = false;
-std::uint64_t originalAmmoFlag = 0;
+bool ammoAvailable = false;
+std::atomic<int> noclipState{-1};
+std::atomic<int> pendingNoclip{-1};
+
+struct FlagOverride {
+    bool active = false;
+    std::uint64_t original = 0;
+
+    std::uint64_t Apply(std::uint64_t flags, std::uint64_t mask, int request) {
+        if (request == 1 && !active) {
+            original = flags & mask;
+            active = true;
+        } else if (request == 0 && active) {
+            active = false;
+            return (flags & ~mask) | original;
+        }
+        return active ? flags & ~mask : flags;
+    }
+};
+
+FlagOverride ammoOverride;
+FlagOverride movementOverride;
+void* controlledSpatial = nullptr;
+Matrix controlledPosition{};
+
+template<typename T>
+T ReadField(const std::uint8_t* entity, std::size_t offset) {
+    T value{};
+    std::memcpy(&value, entity + offset, sizeof(value));
+    return value;
+}
 
 void ResetPlayerState() {
     state.store(-1);
     pending.store(-1);
     ammoState.store(-1);
     pendingAmmo.store(-1);
-    ammoOverride = false;
-    originalAmmoFlag = 0;
+    ammoOverride = {};
+    movementOverride = {};
+    noclipState.store(-1);
+    pendingNoclip.store(-1);
+    controlledSpatial = nullptr;
 }
 
-void UpdateAmmo(std::uint8_t* player) {
+bool ValidTranslation(const Matrix& matrix) {
+    return std::isfinite(matrix.row[3][0]) && std::isfinite(matrix.row[3][1])
+        && std::isfinite(matrix.row[3][2]) && matrix.row[3][3] == 1.0f;
+}
+
+float InputAxis(int positive, int negative) {
+    const bool high = (GetAsyncKeyState(positive) & 0x8000) != 0;
+    const bool low = (GetAsyncKeyState(negative) & 0x8000) != 0;
+    return static_cast<float>(static_cast<int>(high) - static_cast<int>(low));
+}
+
+void MoveThroughScene(void* spatial, void* camera, float delta, bool controls) {
+    if (controls && std::isfinite(delta) && delta > 0) {
+        Matrix view{};
+        getWorldMatrix(camera, &view);
+        const float side = InputAxis('D', 'A');
+        const float forward = InputAxis('W', 'S');
+        const float vertical = InputAxis(VK_SPACE, VK_CONTROL);
+        const float speed = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 18.0f : 5.0f;
+        const float step = speed * (std::min)(delta, 0.05f);
+        Matrix next = controlledPosition;
+        for (int i = 0; i < 3; ++i)
+            next.row[3][i] += (view.row[0][i] * side - view.row[1][i] * forward) * step;
+        next.row[3][2] += vertical * step;
+        if (ValidTranslation(next))
+            controlledPosition = next;
+    }
+    setWorldMatrix(spatial, &controlledPosition);
+}
+
+void UpdateControls(std::uint8_t* player, float delta, bool controls) {
     if (!setFlags)
         return;
 
-    std::uint64_t flags = 0;
-    std::memcpy(&flags, player + CustomFlagsOffset, sizeof(flags));
-    const int request = pendingAmmo.exchange(-1);
+    const auto flags = ReadField<std::uint64_t>(player, CustomFlagsOffset);
     std::uint64_t nextFlags = flags;
-    if (request == 1 && !ammoOverride) {
-        originalAmmoFlag = flags & LimitedAmmoFlag;
-        ammoOverride = true;
-        TraceLoader("Infinite ammo enabled");
-    } else if (request == 0 && ammoOverride) {
-        nextFlags = (flags & ~LimitedAmmoFlag) | originalAmmoFlag;
-        ammoOverride = false;
-        TraceLoader("Infinite ammo disabled");
+    if (ammoAvailable) {
+        const bool previous = ammoOverride.active;
+        nextFlags = ammoOverride.Apply(nextFlags, LimitedAmmoFlag, pendingAmmo.exchange(-1));
+        ammoState.store(ammoOverride.active ? 1 : 0);
+        if (previous != ammoOverride.active)
+            TraceLoader(ammoOverride.active ? "Infinite ammo enabled" : "Infinite ammo disabled");
     }
-    if (ammoOverride)
-        nextFlags &= ~LimitedAmmoFlag;
+
+    void* spatial = nullptr;
+    void* camera = nullptr;
+    if (setWorldMatrix) {
+        spatial = ReadField<void*>(player, PlayerSpatialOffset);
+        camera = ReadField<void*>(player, CameraInterfaceOffset);
+        void** vtable = spatial ? *static_cast<void***>(spatial) : nullptr;
+        const bool ready = vtable && camera && *static_cast<void**>(camera) == expectedCameraVtable
+            && vtable[SetWorldMatrixSlot] == reinterpret_cast<void*>(setWorldMatrix);
+        int request = pendingNoclip.exchange(-1);
+        if (!ready || (movementOverride.active && spatial != controlledSpatial)) {
+            request = 0;
+        } else if (request == 1 && !movementOverride.active) {
+            getWorldMatrix(spatial, &controlledPosition);
+            if (ValidTranslation(controlledPosition)) {
+                controlledSpatial = spatial;
+            } else {
+                request = 0;
+                TraceLoader("Noclip could not read player coordinates");
+            }
+        }
+
+        const bool previous = movementOverride.active;
+        nextFlags = movementOverride.Apply(nextFlags, MovementAllowedFlag, request);
+        noclipState.store(ready ? (movementOverride.active ? 1 : 0) : -1);
+        if (previous != movementOverride.active)
+            TraceLoader(movementOverride.active ? "Noclip enabled" : "Noclip disabled");
+    }
 
     if (nextFlags != flags) {
-        std::uint64_t movement = 0;
-        std::uint32_t locomotion = 0;
-        std::memcpy(&movement, player + MovementFlagsOffset, sizeof(movement));
-        std::memcpy(&locomotion, player + LocomotionFlagsOffset, sizeof(locomotion));
-        setFlags(player, movement, locomotion, nextFlags);
+        setFlags(player, ReadField<std::uint64_t>(player, MovementFlagsOffset),
+            ReadField<std::uint32_t>(player, LocomotionFlagsOffset), nextFlags);
     }
-    ammoState.store(ammoOverride ? 1 : 0);
+    if (movementOverride.active)
+        MoveThroughScene(spatial, camera, delta, controls);
 }
 
 void* ConstructPlayer(void* self, void* info) {
@@ -171,12 +287,22 @@ bool Player::Start() {
     }
     ctorTarget = ctor;
     dtorTarget = dtor;
-    if (!std::memcmp(base + SetFlagsRva, SetFlagsCode, sizeof(SetFlagsCode))
-        && !std::memcmp(base + LimitedAmmoFlagMappingRva, LimitedAmmoFlagMappingCode,
-            sizeof(LimitedAmmoFlagMappingCode))) {
+
+    if (!std::memcmp(base + SetFlagsRva, SetFlagsCode, sizeof(SetFlagsCode))) {
         setFlags = reinterpret_cast<SetFlags>(base + SetFlagsRva);
+        ammoAvailable = !std::memcmp(base + LimitedAmmoFlagMappingRva, LimitedAmmoFlagMappingCode,
+            sizeof(LimitedAmmoFlagMappingCode));
+        if (!std::memcmp(base + MovementFlagMappingRva, MovementFlagMappingCode, sizeof(MovementFlagMappingCode))
+            && !std::memcmp(base + PlayerTransformAccessorRva, PlayerTransformAccessorCode, sizeof(PlayerTransformAccessorCode))
+            && !std::memcmp(base + ReadWorldMatrixRva, ReadWorldMatrixCode, sizeof(ReadWorldMatrixCode))
+            && !std::memcmp(base + WriteWorldMatrixRva, WriteWorldMatrixCode, sizeof(WriteWorldMatrixCode))) {
+            getWorldMatrix = reinterpret_cast<ReadWorldMatrix>(base + ReadWorldMatrixRva);
+            setWorldMatrix = reinterpret_cast<WriteWorldMatrix>(base + WriteWorldMatrixRva);
+            expectedCameraVtable = base + CameraVtableRva;
+        }
     }
-    TraceLoader(setFlags ? "Native limited-ammo flag available" : "Infinite ammo signatures did not match");
+    TraceLoader(ammoAvailable ? "Native limited-ammo flag available" : "Infinite ammo signatures did not match");
+    TraceLoader(setWorldMatrix ? "Native noclip bindings available" : "Noclip signatures did not match");
     return true;
 }
 
@@ -185,7 +311,7 @@ void Player::Stop() {
     if (dtorTarget) MH_DisableHook(dtorTarget);
 }
 
-void Player::Update() {
+void Player::Update(float delta, bool controls) {
     std::lock_guard lock(playerMutex);
     if (!activePlayer || *static_cast<void**>(activePlayer) != expectedVtable)
         return;
@@ -198,7 +324,7 @@ void Player::Update() {
         TraceLoader(enabled ? "Invincibility enabled" : "Invincibility disabled");
     }
     state.store(*property != 0 ? 1 : 0);
-    UpdateAmmo(static_cast<std::uint8_t*>(activePlayer));
+    UpdateControls(static_cast<std::uint8_t*>(activePlayer), delta, controls);
 }
 
 int Player::InvincibilityState() {
@@ -215,4 +341,12 @@ int Player::InfiniteAmmoState() {
 
 void Player::RequestInfiniteAmmo(bool enabled) {
     pendingAmmo.store(enabled ? 1 : 0);
+}
+
+int Player::NoclipState() {
+    return noclipState.load();
+}
+
+void Player::RequestNoclip(bool enabled) {
+    pendingNoclip.store(enabled ? 1 : 0);
 }

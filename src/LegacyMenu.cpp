@@ -184,6 +184,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString& name, bool) {
 }
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&) {
+    Player::RequestNoclip(false);
     {
         std::lock_guard lock(actorsMutex_);
         actors_.clear();
@@ -194,10 +195,10 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
     return HookResult<void>(HookAction::Continue());
 }
 
-void LegacyMenu::OnFrame(const SGameUpdateEvent&) {
+void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     if (!loggedFrame_.exchange(true, std::memory_order_relaxed))
         WriteLog("First gameplay frame callback received");
-    Player::Update();
+    Player::Update(static_cast<float>(event.m_GameTimeDelta.ToSeconds()), Overlay::GameInputAvailable());
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     {
@@ -268,6 +269,15 @@ void LegacyMenu::Draw() {
                 if (ImGui::Checkbox("Munizioni infinite", &infiniteAmmo))
                     Player::RequestInfiniteAmmo(infiniteAmmo);
                 ImGui::EndDisabled();
+
+                const int noclipState = Player::NoclipState();
+                bool noclip = noclipState == 1;
+                ImGui::BeginDisabled(noclipState < 0);
+                if (ImGui::Checkbox("Noclip", &noclip))
+                    Player::RequestNoclip(noclip);
+                ImGui::EndDisabled();
+                if (noclip)
+                    ImGui::TextDisabled("Chiudi F7. WASD, Spazio, Ctrl. Shift accelera.");
 
                 bool noPause = noPause_.load();
                 if (ImGui::Checkbox("Continua quando il gioco perde il focus", &noPause))
