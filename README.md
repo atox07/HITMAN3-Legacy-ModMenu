@@ -10,6 +10,7 @@ An offline plugin for the Windows x64 launch build of HITMAN 3 (3.10.0.0), targe
 - **Noclip** suppresses normal movement and updates the player's world transform. Close the menu to use WASD, Space and Ctrl. Hold Shift to accelerate.
 - In a mission, the panel lists active NPC entries, their state and their character set and outfit variation numbers.
 - Select an unconscious NPC to wake them on the next gameplay frame. Hidden bodies and NPCs being dragged or dumped are skipped.
+- In **NPC**, select a living NPC and press **Rendi bersaglio** to add a native elimination objective to the active offline contract. NPCs without a repository ID cannot be registered.
 - An optional toggle suppresses the game's focus-loss pause.
 
 - **L’IA ignora 47** enables the launch build’s AI visibility flag for 47 until it is switched off or the mission changes.

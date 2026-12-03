@@ -20,6 +20,7 @@
 #include "Functions.h"
 #include "Globals.h"
 #include "IPluginInterface.h"
+#include "LegacyTargets.h"
 #include "Overlay.h"
 #include "Player.h"
 #include "SGameUpdateEvent.h"
@@ -131,6 +132,7 @@ private:
     std::vector<ActorRow> actors_;
     std::optional<ActorRow> wake_;
     std::optional<ActorRow> model_;
+    std::optional<ActorRow> target_;
     std::mutex inventoryMutex_;
     std::vector<ItemRequest> itemRequests_;
     std::future<std::vector<LegacyCatalog::Item>> catalogLoad_;
@@ -142,9 +144,11 @@ private:
     bool disguiseHooks_ = false;
     bool visibilityAvailable_ = false;
     LegacyInventory::Binding inventory_;
+    LegacyTargets::Binding targets_;
     std::atomic<bool> inMission_{false};
     std::atomic<int> inventoryResult_{0};
     std::atomic<int> modelResult_{0};
+    std::atomic<LegacyTargets::Result> targetResult_{LegacyTargets::Result::Idle};
     unsigned revision_ = 0;
     unsigned displayedRevision_ = 0;
     int selected_ = -1;
@@ -173,10 +177,12 @@ void LegacyMenu::Init() {
         });
         visibilityAvailable_ = LegacyGuardVisibility::Bind(base, size);
         inventory_ = LegacyInventory::Bind(base, size);
+        targets_ = LegacyTargets::Bind(base, size);
         LegacyWorldItems::binding = LegacyWorldItems::Bind(base, size);
         WriteLog(disguiseHooks_ ? "Native model and disguise hooks installed" : "Model and disguise signatures did not match");
         WriteLog(visibilityAvailable_ ? "Native AI visibility toggle available" : "AI visibility signatures did not match");
         WriteLog(inventory_.request ? "Native inventory request available" : "Inventory signatures did not match");
+        WriteLog(targets_.manager ? "Native target objective available" : "Target objective signatures did not match");
         WriteLog(LegacyWorldItems::binding.request ? "Native world item request available" : "World item signatures did not match");
     }
     WriteLog(overlay_ ? "DXGI factory hooks installed" : "DXGI factory hooks unavailable");
@@ -246,6 +252,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
     LegacyWorldItems::SceneChanged();
     inventoryResult_.store(0);
     modelResult_.store(0);
+    targetResult_.store(LegacyTargets::Result::Idle);
     {
         std::lock_guard lock(inventoryMutex_);
         itemRequests_.clear();
@@ -255,6 +262,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
         actors_.clear();
         wake_.reset();
         model_.reset();
+        target_.reset();
         ++revision_;
     }
     scanRequested_ = true;
@@ -290,17 +298,42 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     std::optional<ActorRow> model;
+    std::optional<ActorRow> target;
     {
         std::lock_guard lock(actorsMutex_);
         request.swap(wake_);
         model.swap(model_);
+        target.swap(target_);
     }
-    if ((!scan && !request && !model) || !Globals::ActorManager || !Globals::NextActorId)
+    if (!Globals::ActorManager || !Globals::NextActorId) {
+        if (target)
+            targetResult_.store(LegacyTargets::Result::ActorUnavailable);
+        return;
+    }
+    if (!scan && !request && !model && !target)
         return;
 
     auto& active = Globals::ActorManager->m_aActiveActors;
     const unsigned count = (std::min)(static_cast<unsigned>(*Globals::NextActorId),
         static_cast<unsigned>(sizeof(active) / sizeof(active[0])));
+    if (target) {
+        auto result = LegacyTargets::Result::ActorUnavailable;
+        if (!ready) {
+            result = LegacyTargets::Result::ContractUnavailable;
+        } else if (target->index < count) {
+            const auto& current = active[target->index];
+            if (current.m_pInterfaceRef == target->actor && current.m_ref.m_pEntity == target->entity
+                && !target->actor->IsDead())
+                result = LegacyTargets::Add(targets_, {current.m_ref.m_pEntity, target->actor});
+        }
+        targetResult_.store(result);
+        if (result == LegacyTargets::Result::Added)
+            WriteLog("Actor registered as native contract target");
+        if (result == LegacyTargets::Result::ObjectiveRejected)
+            WriteLog("Native objective was not confirmed in the target list");
+    }
+    if (!scan && !request && !model)
+        return;
     if (model) {
         modelResult_.store(-1);
         if (model->index < count) {
@@ -443,6 +476,28 @@ void LegacyMenu::DrawActors() {
     ImGui::EndDisabled();
     if (modelResult_.load() < 0)
         ImGui::TextDisabled("Modello non disponibile per questo NPC.");
+
+    const auto targetStatus = targetResult_.load();
+    const bool canMark = targets_.manager && inMission_.load() && selected_ >= 0
+        && static_cast<std::size_t>(selected_) < actors_.size()
+        && targetStatus != LegacyTargets::Result::Pending;
+    ImGui::BeginDisabled(!canMark);
+    if (ImGui::Button("Rendi bersaglio") && canMark) {
+        target_ = actors_[static_cast<std::size_t>(selected_)];
+        targetResult_.store(LegacyTargets::Result::Pending);
+    }
+    ImGui::EndDisabled();
+    using TargetResult = LegacyTargets::Result;
+    switch (targetResult_.load()) {
+    case TargetResult::Idle: break;
+    case TargetResult::Pending: ImGui::TextDisabled("Registrazione in corso."); break;
+    case TargetResult::Added: ImGui::TextUnformatted("Bersaglio aggiunto agli obiettivi."); break;
+    case TargetResult::AlreadyTarget: ImGui::TextDisabled("NPC gia presente tra i bersagli."); break;
+    case TargetResult::ActorUnavailable: ImGui::TextDisabled("NPC morto o non disponibile."); break;
+    case TargetResult::NoRepositoryId: ImGui::TextDisabled("L'NPC non ha un ID per gli obiettivi."); break;
+    case TargetResult::ContractUnavailable: ImGui::TextDisabled("Contratto in corso non disponibile."); break;
+    case TargetResult::ObjectiveRejected: ImGui::TextDisabled("Il gioco non ha confermato il bersaglio."); break;
+    }
 
     if (ImGui::BeginChild("Actors", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
         ImGuiListClipper clipper;
