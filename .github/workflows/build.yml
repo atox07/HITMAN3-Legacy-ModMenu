@@ -35,6 +35,14 @@ jobs:
       - name: Enable loader diagnostics
         run: git -C upstream apply --ignore-space-change --whitespace=nowarn ../patches/loader-diagnostics.patch
 
+      - name: Checkout ImGuizmo
+        uses: actions/checkout@v4
+        with:
+          repository: CedricGuillemet/ImGuizmo
+          ref: 5b473bc30438dc128520b90b688745bca85c4a91
+          path: imguizmo
+          persist-credentials: false
+
       - name: Configure
         run: cmake -S . -B build -A x64 -DCMAKE_POLICY_VERSION_MINIMUM=3.5
 
@@ -51,6 +59,7 @@ jobs:
           }
           Copy-Item README.md, LICENSE -Destination 'build/package'
           Copy-Item imgui/LICENSE.txt -Destination 'build/package/LICENSE-ImGui.txt'
+          Copy-Item imguizmo/LICENSE -Destination 'build/package/LICENSE-ImGuizmo.txt'
           Copy-Item build/_deps/nlohmann_json-src/LICENSE.MIT -Destination 'build/package/LICENSE-nlohmann-json.txt'
 
       - name: Upload DLL

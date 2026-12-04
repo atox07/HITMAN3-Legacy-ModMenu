@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <Windows.h>
 #include <imgui.h>
+#include <ImGuizmo.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +25,7 @@
 #include "Overlay.h"
 #include "Player.h"
 #include "SGameUpdateEvent.h"
+#include "Spooner.h"
 #include "ZActor.h"
 #include "hitman-catalog.hpp"
 #include "hitman-disguise-hooks.hpp"
@@ -145,6 +147,8 @@ private:
     bool visibilityAvailable_ = false;
     LegacyInventory::Binding inventory_;
     LegacyTargets::Binding targets_;
+    Spooner::Editor spooner_;
+    std::atomic<bool> spoonerVisible_{false};
     std::atomic<bool> inMission_{false};
     std::atomic<int> inventoryResult_{0};
     std::atomic<int> modelResult_{0};
@@ -178,6 +182,7 @@ void LegacyMenu::Init() {
         visibilityAvailable_ = LegacyGuardVisibility::Bind(base, size);
         inventory_ = LegacyInventory::Bind(base, size);
         targets_ = LegacyTargets::Bind(base, size);
+        WriteLog(spooner_.Bind(base, size) ? "Spooner bindings available" : "Spooner signatures did not match");
         LegacyWorldItems::binding = LegacyWorldItems::Bind(base, size);
         WriteLog(disguiseHooks_ ? "Native model and disguise hooks installed" : "Model and disguise signatures did not match");
         WriteLog(visibilityAvailable_ ? "Native AI visibility toggle available" : "AI visibility signatures did not match");
@@ -245,6 +250,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString& name, bool) {
 }
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&) {
+    spooner_.Reset();
     Player::RequestNoclip(false);
     inMission_.store(false);
     LegacyGuardVisibility::requested.store(false);
@@ -295,6 +301,8 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     }, &frame);
     inMission_.store(ready);
     LegacyGuardVisibility::Update(ready);
+    spooner_.Update(static_cast<float>(event.m_GameTimeDelta.ToSeconds()), ready,
+        Overlay::IsOpen() && spoonerVisible_.load());
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     std::optional<ActorRow> model;
@@ -386,6 +394,8 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
 }
 
 void LegacyMenu::Draw() {
+    bool spoonerVisible = false;
+    ImGuizmo::BeginFrame();
     ImGui::SetNextWindowSize(ImVec2(540, 390), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("HITMAN 3 Legacy Mod Menu")) {
@@ -443,10 +453,16 @@ void LegacyMenu::Draw() {
                 DrawInventory();
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("Spooner")) {
+                spoonerVisible = true;
+                spooner_.Draw();
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
     }
     ImGui::End();
+    spoonerVisible_.store(spoonerVisible);
 }
 
 void LegacyMenu::DrawActors() {
