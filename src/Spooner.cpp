@@ -228,6 +228,11 @@ void Editor::Reset() {
     snapshot_ = {};
 }
 
+bool Editor::CapturesMovement() {
+    std::lock_guard lock(mutex_);
+    return freeCamera_ && input_.enabled;
+}
+
 void* Editor::ResolveSelection() const {
     if (!Readable(selection_.entity, sizeof(void*)))
         return nullptr;

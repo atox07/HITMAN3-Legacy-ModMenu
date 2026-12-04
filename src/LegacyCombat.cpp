@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "LegacyCombat.h"
 
+#include <chrono>
 #include <initializer_list>
+#include <mutex>
+#include <MinHook.h>
 
 namespace LegacyCombat {
 namespace {
@@ -29,7 +32,12 @@ constexpr std::size_t OutfitId = 0x420;
 constexpr std::size_t OutfitCharset = 0x430;
 constexpr std::size_t OutfitVariation = 0x434;
 constexpr unsigned LeaveUnpurged = 2;
-constexpr unsigned ShootTarget = 3;
+constexpr unsigned Killer = 8;
+constexpr unsigned InSight = 66;
+constexpr std::uintptr_t ReceiveDamageRva = 0x211880;
+constexpr std::size_t DamageReceiverPlayer = 0x218;
+constexpr std::size_t DamageSource = 0x10;
+constexpr std::size_t DamageProjectileFlags = 0x160;
 
 using GetId = void** (*)(void*, void**);
 using GetKnowledge = void* (*)(void*);
@@ -38,6 +46,31 @@ using FindRelation = void** (*)(void*, void**, void* const*);
 using ReadGoalTarget = void** (*)(void**, void* const*);
 using AddGoal = void (*)(void*, int, void* const*, const String*);
 using ChangeRelation = bool (*)(void*, int, float, const String*, bool);
+using ReceiveDamage = bool (*)(void*, const void*);
+using Clock = std::chrono::steady_clock;
+
+struct Shot {
+    void* player = nullptr;
+    void* source = nullptr;
+    Clock::time_point time{};
+};
+
+std::mutex shotMutex;
+Shot lastShot;
+ReceiveDamage originalDamage = nullptr;
+std::uint8_t* damageHook = nullptr;
+
+bool RecordIncomingDamage(void* receiver, const void* damage) {
+    if (receiver && damage && (Read<std::uint8_t>(damage, DamageProjectileFlags) & 1)) {
+        auto* player = Read<void*>(receiver, DamageReceiverPlayer);
+        auto* shooter = Read<void*>(damage, DamageSource);
+        if (player && shooter) {
+            std::lock_guard lock(shotMutex);
+            lastShot = {player, shooter, Clock::now()};
+        }
+    }
+    return originalDamage(receiver, damage);
+}
 
 template<class T>
 T Address(std::uint8_t* image, std::uintptr_t rva) {
@@ -76,6 +109,17 @@ bool Control::Bind(std::uint8_t* image, std::size_t size) {
         || !Matches(image, 0x26cbb0, {0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0xda}))
         return false;
     image_ = image;
+    if (Matches(image, ReceiveDamageRva, {0x40, 0x55, 0x56, 0x41, 0x56, 0x48, 0x8b, 0xec,
+            0x48, 0x81, 0xec, 0x80, 0x00, 0x00, 0x00})) {
+        auto* target = image + ReceiveDamageRva;
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&RecordIncomingDamage),
+                reinterpret_cast<void**>(&originalDamage)) == MH_OK) {
+            if (MH_EnableHook(target) == MH_OK)
+                damageHook = target;
+            else
+                MH_RemoveHook(target);
+        }
+    }
     spawnAvailable_ = Matches(image, 0xfdf990, {0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x5b, 0x10})
         && Matches(image, 0xfbd480, {0x48, 0x89, 0x5c, 0x24, 0x10, 0x55, 0x56, 0x41, 0x56})
         && Matches(image, 0xfbc540, {0x8b, 0x01, 0x85, 0xc0, 0x78})
@@ -84,7 +128,29 @@ bool Control::Bind(std::uint8_t* image, std::size_t size) {
     return true;
 }
 
+void Control::Stop() {
+    if (damageHook)
+        MH_DisableHook(damageHook);
+    damageHook = nullptr;
+}
+
+bool Control::CanTrackShots() const {
+    return damageHook != nullptr;
+}
+
+void* Control::RecentShooter(void* player) const {
+    if (!player || !damageHook)
+        return nullptr;
+    std::lock_guard lock(shotMutex);
+    return lastShot.player == player && Clock::now() - lastShot.time < std::chrono::seconds(6)
+        ? lastShot.source : nullptr;
+}
+
 void Control::Reset() {
+    {
+        std::lock_guard lock(shotMutex);
+        lastShot = {};
+    }
     if (image_ && actorTemplate_.index >= 0)
         Address<void (*)(Resource*)>(image_, 0xfb1680)(&actorTemplate_);
     actorTemplate_ = {};
@@ -135,7 +201,7 @@ bool Control::Arm(void* actor) const {
     return Address<bool (*)(void*, const Guid*)>(image_, 0x19e8a0)(inventory, &pistol);
 }
 
-bool Control::Assign(void* actor, void* target, Goal goal) const {
+bool Control::Assign(void* actor, void* target, Goal goal, bool discovered) const {
     auto* knowledge = Knowledge(actor);
     if (!knowledge || !target)
         return false;
@@ -149,38 +215,69 @@ bool Control::Assign(void* actor, void* target, Goal goal) const {
     Address<void (*)(void*)>(image_, 0x230f90)(relation);
     if (goal == Goal::Entourage)
         Address<ChangeRelation>(image_, 0x26cbb0)(relation, LeaveUnpurged, 0.0f, &reason, false);
+    if (discovered) {
+        Address<ChangeRelation>(image_, 0x26cbb0)(relation, InSight, 2.0f, &reason, false);
+        Address<ChangeRelation>(image_, 0x26cbb0)(relation, Killer, 30.0f, &reason, false);
+    }
     Address<AddGoal>(image_, 0x26cde0)(knowledge, static_cast<int>(goal), &relation, &reason);
     Address<void (*)(void*)>(image_, 0x26a930)(relation);
     return true;
 }
 
-bool Control::Attack(void* actor, void* target) const {
-    return Assign(actor, target, Goal::Kill);
+bool Control::Attack(void* actor, void* target, bool discovered) const {
+    return Assign(actor, target, Goal::Kill, discovered);
 }
 
-bool Control::TargetsForCombat(void* actor, void* target) const {
+bool Control::ResetActor(void* actor, void* player) const {
     auto* knowledge = Knowledge(actor);
-    if (!knowledge || !target)
+    if (!knowledge)
         return false;
-    void* relation = nullptr;
-    Address<FindRelation>(image_, 0x253080)(knowledge, &relation, &target);
-    if (!relation)
+    auto* actorInterface = static_cast<std::uint8_t*>(actor) + ActorInterfaceOffset;
+    const auto cancelAction = Read<void (*)(void*)>(image_ + ActorInterfaceVtable, 0x180);
+    if (cancelAction != Address<void (*)(void*)>(image_, 0x275440))
         return false;
-    if (Read<unsigned>(relation, 0x18) & (1u << ShootTarget))
-        return true;
-
-    // The native AI goal setter stores the target and its active flag
-    // in the first goal record (AIG_Kill).
     const auto goals = View(static_cast<const std::uint8_t*>(knowledge) + 0x30, 0x60);
-    if (!goals.count)
-        return false;
-    const auto targets = View(goals.data, sizeof(void*));
-    const auto active = View(goals.data + 0x30, sizeof(bool));
-    for (std::size_t i = 0; i < (std::min)(targets.count, active.count); ++i) {
-        if (active.data[i] && Read<void*>(targets.data, i * sizeof(void*)) == relation)
-            return true;
+    const String reason{};
+    for (std::size_t index = 0; index < (std::min)(goals.count, std::size_t{36}); ++index) {
+        const auto* goal = goals.data + index * 0x60;
+        const auto targets = View(goal, sizeof(void*));
+        const auto active = View(goal + 0x30, sizeof(bool));
+        for (std::size_t i = 0; i < (std::min)(targets.count, active.count); ++i) {
+            const auto target = Read<void*>(targets.data, i * sizeof(void*));
+            if (target && active.data[i])
+                Address<AddGoal>(image_, 0x24e1d0)(knowledge, static_cast<int>(index), &target, &reason);
+        }
     }
-    return false;
+    void* relation = nullptr;
+    Address<FindRelation>(image_, 0x253080)(knowledge, &relation, &player);
+    if (relation) {
+        using Expire = void (*)(void*, int, float, const String*);
+        Address<Expire>(image_, 0x24e110)(relation, Killer, 0.f, &reason);
+        Address<Expire>(image_, 0x24e110)(relation, InSight, 0.f, &reason);
+    }
+    cancelAction(actorInterface);
+    return true;
+}
+
+bool Control::IsGuard(void* actor) const {
+    if (!IsActor(actor))
+        return false;
+    const auto* outfit = Read<const void*>(actor, ActorKit + sizeof(void*));
+    return outfit && Read<int>(outfit, 0x108) == 1;
+}
+
+bool Control::CopyGuardOutfit(void* actor, void* guard) const {
+    if (!IsActor(actor) || !IsGuard(guard)
+        || !Matches(image_, 0x23cb20, {0x48, 0x89, 0x5c, 0x24, 0x10, 0x48, 0x89, 0x6c, 0x24, 0x18}))
+        return false;
+    const auto kit = Read<EntityRef>(guard, ActorKit);
+    const auto charset = Read<int>(guard, OutfitCharset);
+    const auto variation = Read<int>(guard, OutfitVariation);
+    if (!LegacyOutfits::GetVariation(kit, charset, variation, LegacyOutfits::ActorVariant))
+        return false;
+    Address<void (*)(void*, const EntityRef*, int, int, bool)>(image_, 0x23cb20)(
+        actor, &kit, charset, variation, false);
+    return IsGuard(actor);
 }
 
 bool Control::Follow(void* guard, void* player) const {

@@ -125,6 +125,7 @@ struct FlagOverride {
 
 FlagOverride ammoOverride;
 FlagOverride movementOverride;
+bool noclipActive = false;
 void* controlledSpatial = nullptr;
 Matrix controlledPosition{};
 
@@ -142,6 +143,7 @@ void ResetPlayerState() {
     pendingAmmo.store(-1);
     ammoOverride = {};
     movementOverride = {};
+    noclipActive = false;
     noclipState.store(-1);
     pendingNoclip.store(-1);
     controlledSpatial = nullptr;
@@ -177,7 +179,7 @@ void MoveThroughScene(void* spatial, void* camera, float delta, bool controls) {
     setWorldMatrix(spatial, &controlledPosition);
 }
 
-void UpdateControls(std::uint8_t* player, float delta, bool controls) {
+void UpdateControls(std::uint8_t* player, float delta, bool controls, bool freecam) {
     if (!setFlags)
         return;
 
@@ -200,9 +202,9 @@ void UpdateControls(std::uint8_t* player, float delta, bool controls) {
         const bool ready = vtable && camera && *static_cast<void**>(camera) == expectedCameraVtable
             && vtable[SetWorldMatrixSlot] == reinterpret_cast<void*>(setWorldMatrix);
         int request = pendingNoclip.exchange(-1);
-        if (!ready || (movementOverride.active && spatial != controlledSpatial)) {
+        if (!ready || (noclipActive && spatial != controlledSpatial)) {
             request = 0;
-        } else if (request == 1 && !movementOverride.active) {
+        } else if (request == 1 && !noclipActive) {
             getWorldMatrix(spatial, &controlledPosition);
             if (ValidTranslation(controlledPosition)) {
                 controlledSpatial = spatial;
@@ -212,19 +214,22 @@ void UpdateControls(std::uint8_t* player, float delta, bool controls) {
             }
         }
 
-        const bool previous = movementOverride.active;
-        nextFlags = movementOverride.Apply(nextFlags, MovementAllowedFlag, request);
-        noclipState.store(ready ? (movementOverride.active ? 1 : 0) : -1);
-        if (previous != movementOverride.active)
-            TraceLoader(movementOverride.active ? "Noclip enabled" : "Noclip disabled");
+        const bool previous = noclipActive;
+        if (request >= 0)
+            noclipActive = request != 0;
+        noclipState.store(ready ? (noclipActive ? 1 : 0) : -1);
+        if (previous != noclipActive)
+            TraceLoader(noclipActive ? "Noclip enabled" : "Noclip disabled");
     }
+    // Both tools share the engine movement flag and its saved original value.
+    nextFlags = movementOverride.Apply(nextFlags, MovementAllowedFlag, noclipActive || freecam ? 1 : 0);
 
     if (nextFlags != flags) {
         setFlags(player, ReadField<std::uint64_t>(player, MovementFlagsOffset),
             ReadField<std::uint32_t>(player, LocomotionFlagsOffset), nextFlags);
     }
-    if (movementOverride.active)
-        MoveThroughScene(spatial, camera, delta, controls);
+    if (noclipActive)
+        MoveThroughScene(spatial, camera, delta, controls && !freecam);
 }
 
 void* ConstructPlayer(void* self, void* info) {
@@ -311,7 +316,7 @@ void Player::Stop() {
     if (dtorTarget) MH_DisableHook(dtorTarget);
 }
 
-void Player::Update(float delta, bool controls) {
+void Player::Update(float delta, bool controls, bool freecam) {
     std::lock_guard lock(playerMutex);
     if (!activePlayer || *static_cast<void**>(activePlayer) != expectedVtable)
         return;
@@ -324,7 +329,7 @@ void Player::Update(float delta, bool controls) {
         TraceLoader(enabled ? "Invincibility enabled" : "Invincibility disabled");
     }
     state.store(*property != 0 ? 1 : 0);
-    UpdateControls(static_cast<std::uint8_t*>(activePlayer), delta, controls);
+    UpdateControls(static_cast<std::uint8_t*>(activePlayer), delta, controls, freecam);
 }
 
 bool Player::WithCurrent(void (*action)(void*, void*), void* context) {

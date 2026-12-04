@@ -4,7 +4,7 @@
 namespace Player {
 bool Start();
 void Stop();
-void Update(float delta, bool controls);
+void Update(float delta, bool controls, bool freecam);
 bool WithCurrent(void (*action)(void*, void*), void* context);
 int InvincibilityState();
 void RequestInvincibility(bool enabled);

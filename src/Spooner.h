@@ -25,6 +25,7 @@ public:
     bool Bind(std::uint8_t* image, std::size_t size);
     void Update(float delta, bool missionReady, bool menuVisible);
     void Reset();
+    bool CapturesMovement();
     std::optional<NpcSelection> Draw();
     bool SelectNpc(void* entity, void* actor, unsigned index);
 
