@@ -5,7 +5,8 @@
 
 namespace LegacyNpcActions {
 enum class Result { Idle, Pending, Unavailable, Selected, WeaponDropped, NoWeapon, Rejected,
-    CombatOrdered, BodyguardSpawned, GuardRequired, BodyguardLimit, TimedOut };
+    CombatOrdered, BodyguardSpawned, BodyguardLimit, TimedOut,
+    WeaponRequested, AlreadyArmed, BodyguardAssigned, AlreadyBodyguard };
 
 struct Binding {
     using Drop = bool (*)(void*, const LegacyOutfits::EntityRef*, bool);

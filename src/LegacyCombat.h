@@ -21,18 +21,20 @@ public:
     void Reset();
 
     void* PlayerEntity(void* player) const;
-    bool IsGuard(void* actor) const;
     bool HasWeapon(void* actor) const;
     bool Arm(void* actor) const;
     bool Attack(void* actor, void* target) const;
     bool TargetsForCombat(void* actor, void* target) const;
     bool Follow(void* guard, void* player) const;
     void StopAttack(void* guard, void* target) const;
+    int Role(void* actor) const;
+    void StopFollow(void* guard, void* player, int previousRole) const;
     SpawnResult Spawn(void* source, void* player, unsigned position);
 
 private:
     enum class Goal : int { Kill = 0, Entourage = 29 };
     bool Assign(void* actor, void* target, Goal goal) const;
+    void Remove(void* actor, void* target, Goal goal) const;
     bool IsActor(void* actor) const;
     void* Inventory(void* actor) const;
     void* Knowledge(void* actor) const;

@@ -114,13 +114,6 @@ void* Control::PlayerEntity(void* player) const {
     return entity;
 }
 
-bool Control::IsGuard(void* actor) const {
-    if (!IsActor(actor))
-        return false;
-    const auto* outfit = Read<const void*>(actor, 0xff0);
-    return outfit && Read<int>(outfit, 0x108) == 1;
-}
-
 void* Control::Inventory(void* actor) const {
     if (!IsActor(actor))
         return nullptr;
@@ -191,14 +184,34 @@ bool Control::TargetsForCombat(void* actor, void* target) const {
 }
 
 bool Control::Follow(void* guard, void* player) const {
-    if (!IsGuard(guard))
+    if (!Knowledge(guard) || !player)
         return false;
-    Address<void (*)(void*, int)>(image_, 0x2771f0)(guard, 1);
-    return Assign(guard, player, Goal::Entourage);
+    const auto setRole = Address<void (*)(void*, int)>(image_, 0x2771f0);
+    const int previousRole = Read<int>(guard, 0x1164);
+    setRole(guard, 1);
+    if (Assign(guard, player, Goal::Entourage))
+        return true;
+    setRole(guard, previousRole);
+    return false;
 }
 
 void Control::StopAttack(void* guard, void* target) const {
-    auto* knowledge = Knowledge(guard);
+    Remove(guard, target, Goal::Kill);
+}
+
+int Control::Role(void* actor) const {
+    return IsActor(actor) ? Read<int>(actor, 0x1164) : 0;
+}
+
+void Control::StopFollow(void* guard, void* player, int previousRole) const {
+    if (!Knowledge(guard))
+        return;
+    Remove(guard, player, Goal::Entourage);
+    Address<void (*)(void*, int)>(image_, 0x2771f0)(guard, previousRole);
+}
+
+void Control::Remove(void* actor, void* target, Goal goal) const {
+    auto* knowledge = Knowledge(actor);
     if (!knowledge || !target)
         return;
     void* subject = nullptr;
@@ -206,13 +219,13 @@ void Control::StopAttack(void* guard, void* target) const {
     if (!subject)
         return;
     const String reason{};
-    Address<AddGoal>(image_, 0x24e2d0)(knowledge, static_cast<int>(Goal::Kill), &subject, &reason);
+    Address<AddGoal>(image_, 0x24e2d0)(knowledge, static_cast<int>(goal), &subject, &reason);
     Address<void (*)(void**)>(image_, 0x19cfa0)(&subject);
 }
 
 SpawnResult Control::Spawn(void* source, void* player, unsigned position) {
     using State = SpawnResult::State;
-    if (!spawnAvailable_ || !IsGuard(source) || !PlayerEntity(player))
+    if (!spawnAvailable_ || !IsActor(source) || !PlayerEntity(player))
         return {State::Failed};
     const auto kit = Read<EntityRef>(source, ActorKit);
     const auto charset = Read<int>(source, OutfitCharset);

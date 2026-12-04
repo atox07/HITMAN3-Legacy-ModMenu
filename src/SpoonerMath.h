@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace Spooner {
 struct Vec3 {
@@ -72,4 +73,37 @@ inline Vec3 CursorRay(const Matrix& camera, const Matrix& projection, float x, f
     return Unit(camera.Axis(0) * (x / projection.row[0][0])
         + camera.Axis(1) * (y / projection.row[1][1]) + camera.Axis(2) * -1.f);
 }
+inline std::optional<float> RayNpc(Vec3 origin, Vec3 direction, Vec3 feet, bool prone) {
+    constexpr float heights[]{0.30f, 0.58f, 0.86f, 1.14f, 1.42f, 1.64f};
+    const float radius = prone ? 0.50f : 0.31f;
+    const auto offset = feet + origin * -1.f;
+    float nearest = 250.f;
+    for (const float height : heights) {
+        const auto center = offset + Vec3{0.f, 0.f, prone ? 0.23f : height};
+        const auto along = Dot(center, direction);
+        const auto missSquared = Dot(center, center) - along * along;
+        if (along > 0.f && missSquared < radius * radius)
+            nearest = (std::min)(nearest, (std::max)(0.f, along - std::sqrt(radius * radius - missSquared)));
+        if (prone)
+            break;
+    }
+    return nearest < 250.f ? std::optional{nearest} : std::nullopt;
+}
+
+inline std::optional<Vec3> Project(const Matrix& camera, const Matrix& projection, Vec3 world) {
+    const auto relative = world + camera.Axis(3) * -1.f;
+    const float local[]{Dot(relative, camera.Axis(0)), Dot(relative, camera.Axis(1)),
+        Dot(relative, camera.Axis(2)), 1.f};
+    Vec3 clip{};
+    float w = 0.f;
+    for (int i = 0; i < 4; ++i) {
+        clip.x += local[i] * projection.row[i][0];
+        clip.y += local[i] * projection.row[i][1];
+        w += local[i] * projection.row[i][3];
+    }
+    if (!std::isfinite(w) || w <= 0.01f || !std::isfinite(clip.x) || !std::isfinite(clip.y))
+        return std::nullopt;
+    return Vec3{clip.x / w, clip.y / w, 0.f};
+}
+
 }

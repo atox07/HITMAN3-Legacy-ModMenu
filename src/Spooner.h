@@ -13,13 +13,20 @@ struct Ref {
     void* spatial = nullptr;
 };
 
+struct NpcSelection {
+    void* entity = nullptr;
+    void* actor = nullptr;
+    unsigned index = 0;
+    char name[96]{};
+};
+
 class Editor {
 public:
     bool Bind(std::uint8_t* image, std::size_t size);
     void Update(float delta, bool missionReady, bool menuVisible);
     void Reset();
-    void Draw();
-    bool SelectNpc(void* entity, void* actor);
+    std::optional<NpcSelection> Draw();
+    bool SelectNpc(void* entity, void* actor, unsigned index);
 
 private:
     enum class Status { Idle, Ready, CameraUnavailable, NoObject, Selected };
@@ -44,13 +51,14 @@ private:
         bool active = false;
         bool selected = false;
         bool canUndo = false;
-        bool npc = false;
+        std::optional<NpcSelection> npc;
         Status status = Status::Idle;
     };
 
     bool StartCamera();
     void StopCamera();
     bool Pick(const Vec3& normalized);
+    bool SetSelection(Ref selection, std::optional<NpcSelection> npc);
     void* ResolveSelection() const;
 
     std::mutex mutex_;
@@ -59,7 +67,7 @@ private:
     std::uint8_t* image_ = nullptr;
     Ref destination_;
     Ref selection_;
-    void* selectedActor_ = nullptr;
+    std::optional<NpcSelection> selectedNpc_;
     void* freeCamera_ = nullptr;
     void* cameraSource_ = nullptr;
     void* originalSource_ = nullptr;

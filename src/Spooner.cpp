@@ -5,9 +5,12 @@
 #include <imgui.h>
 #include <ImGuizmo.h>
 #include "hitman-outfit-bindings.hpp"
+#include "Globals.h"
+#include "ZActor.h"
 
 #include <array>
 #include <initializer_list>
+#include <iterator>
 
 namespace Spooner {
 namespace {
@@ -94,6 +97,39 @@ static_assert(sizeof(RayInput) == 0x60);
 float Key(ImGuiKey positive, ImGuiKey negative) {
     return static_cast<float>(ImGui::IsKeyDown(positive)) - static_cast<float>(ImGui::IsKeyDown(negative));
 }
+
+void DrawSelectionFrame(const Matrix& camera, const Matrix& projection, Vec3 point,
+                        bool npc, const ImGuiViewport& viewport) {
+    const auto screen = [&](Vec3 world) -> std::optional<ImVec2> {
+        const auto normalized = Project(camera, projection, world);
+        if (!normalized)
+            return std::nullopt;
+        return ImVec2{viewport.Pos.x + (normalized->x + 1.f) * viewport.Size.x * 0.5f,
+            viewport.Pos.y + (1.f - normalized->y) * viewport.Size.y * 0.5f};
+    };
+    const auto center = screen(point);
+    if (!center)
+        return;
+
+    ImVec2 low{center->x - 11.f, center->y - 11.f};
+    ImVec2 high{center->x + 11.f, center->y + 11.f};
+    const auto right = camera.Axis(0) * (npc ? 0.36f : 0.48f);
+    const auto top = point + Vec3{0.f, 0.f, npc ? 1.8f : 0.48f};
+    for (const auto edge : {point + right, point + right * -1.f, top + right, top + right * -1.f}) {
+        if (const auto pixel = screen(edge)) {
+            low.x = (std::min)(low.x, pixel->x);
+            low.y = (std::min)(low.y, pixel->y);
+            high.x = (std::max)(high.x, pixel->x);
+            high.y = (std::max)(high.y, pixel->y);
+        }
+    }
+
+    auto* draw = ImGui::GetForegroundDrawList();
+    const auto color = npc ? IM_COL32(105, 240, 158, 255) : IM_COL32(108, 198, 255, 255);
+    draw->AddRect(low, high, IM_COL32(0, 0, 0, 220), 2.f, 0, 4.f);
+    draw->AddRect(low, high, color, 2.f, 0, 2.f);
+}
+
 }
 
 bool Editor::Bind(std::uint8_t* image, std::size_t size) {
@@ -178,7 +214,7 @@ void Editor::StopCamera() {
     }
     destination_ = {};
     selection_ = {};
-    selectedActor_ = nullptr;
+    selectedNpc_.reset();
     freeCamera_ = nullptr;
     cameraSource_ = nullptr;
     originalSource_ = nullptr;
@@ -193,31 +229,37 @@ void Editor::Reset() {
 }
 
 void* Editor::ResolveSelection() const {
-    if (!Readable(selection_.entity, sizeof(void*))
-        || (selectedActor_ && !HasVtable(selectedActor_, image_ + LegacyOutfits::ActorVtableRva)))
+    if (!Readable(selection_.entity, sizeof(void*)))
         return nullptr;
+    if (selectedNpc_) {
+        if (!Globals::ActorManager || !Globals::NextActorId)
+            return nullptr;
+        const auto& actors = Globals::ActorManager->m_aActiveActors;
+        if (selectedNpc_->index >= (std::min)(static_cast<unsigned>(*Globals::NextActorId),
+                static_cast<unsigned>(std::size(actors))))
+            return nullptr;
+        const auto& current = actors[selectedNpc_->index];
+        if (current.m_ref.m_pEntity != selectedNpc_->entity || current.m_pInterfaceRef != selectedNpc_->actor)
+            return nullptr;
+    }
     auto* spatial = Function<Query>(image_, EntityQuery)(&selection_.entity, image_ + SpatialType);
-    return spatial == selection_.spatial && Editable(spatial, image_) ? spatial : nullptr;
+    if (spatial != selection_.spatial)
+        return nullptr;
+    return selectedNpc_ ? (Readable(spatial, 0xa0) ? spatial : nullptr)
+        : (Editable(spatial, image_) ? spatial : nullptr);
 }
 
-bool Editor::SelectNpc(void* entity, void* actor) {
-    std::lock_guard lock(mutex_);
-    if (!image_ || !Readable(entity, sizeof(void*))
-        || !HasVtable(actor, image_ + LegacyOutfits::ActorVtableRva))
+bool Editor::SetSelection(Ref selection, std::optional<NpcSelection> npc) {
+    if (!Readable(selection.spatial, 0xa0) || (!npc && !Editable(selection.spatial, image_)))
         return false;
-    auto* spatial = Function<Query>(image_, EntityQuery)(&entity, image_ + SpatialType);
-    if (!Editable(spatial, image_)) {
-        snapshot_.status = Status::NoObject;
-        return false;
-    }
     Matrix original{};
-    Function<WorldRead>(image_, GetWorld)(spatial, &original);
+    Function<WorldRead>(image_, GetWorld)(selection.spatial, &original);
     if (!original.Valid())
         return false;
-    selection_ = {entity, spatial};
-    selectedActor_ = actor;
+    selection_ = selection;
+    selectedNpc_ = npc;
     originalObject_ = original;
-    undoAvailable_ = true;
+    undoAvailable_ = Editable(selection.spatial, image_);
     input_.pick.reset();
     input_.transform.reset();
     input_.undo = false;
@@ -225,6 +267,19 @@ bool Editor::SelectNpc(void* entity, void* actor) {
     input_.enabled = true;
     snapshot_.status = Status::Selected;
     return true;
+}
+
+bool Editor::SelectNpc(void* entity, void* actor, unsigned index) {
+    std::lock_guard lock(mutex_);
+    if (!image_ || !Readable(entity, sizeof(void*))
+        || !HasVtable(actor, image_ + LegacyOutfits::ActorVtableRva))
+        return false;
+    const auto* name = static_cast<ZActor*>(actor)->m_sActorName.c_str();
+    NpcSelection npc{entity, actor, index};
+    if (name)
+        strncpy_s(npc.name, name, _TRUNCATE);
+    auto* spatial = Function<Query>(image_, EntityQuery)(&entity, image_ + SpatialType);
+    return SetSelection({entity, spatial}, npc);
 }
 
 bool Editor::Pick(const Vec3& normalized) {
@@ -240,24 +295,56 @@ bool Editor::Pick(const Vec3& normalized) {
     Function<EngineCleanup>(image_, RayOutputInit)(output.data());
     const bool hit = Function<RayCast>(image_, ClosestHit)(collision, &ray, output.data());
     const auto candidate = Read<Ref>(output.data(), 0x40);
+    const auto fraction = Read<float>(output.data(), 0x20);
     Function<EngineCleanup>(image_, FreeBoneArray)(output.data() + 0x80);
     Function<EngineCleanup>(image_, FreeResource)(output.data() + 0x50);
     Function<EngineCleanup>(image_, ReleasePhysicsRef)(output.data() + 0x38);
     Function<EngineCleanup>(image_, FreeResource)(output.data() + 0x24);
-    if (!hit || !candidate.entity || !Editable(candidate.spatial, image_))
-        return false;
-    selection_ = candidate;
-    selectedActor_ = nullptr;
-    auto* spatial = ResolveSelection();
-    if (!spatial) {
-        selection_ = {};
-        return false;
+    const auto query = Function<Query>(image_, EntityQuery);
+    if (Globals::ActorManager && Globals::NextActorId) {
+        const auto& actors = Globals::ActorManager->m_aActiveActors;
+        const auto count = (std::min)(static_cast<unsigned>(*Globals::NextActorId),
+            static_cast<unsigned>(std::size(actors)));
+        std::optional<NpcSelection> chosen;
+        void* chosenSpatial = nullptr;
+        float nearest = hit && std::isfinite(fraction) && fraction >= 0.f && fraction <= 1.f
+            ? fraction * 250.f + 0.055f : 250.f;
+        for (unsigned index = 0; index < count; ++index) {
+            const auto& ref = actors[index];
+            auto* actor = ref.m_pInterfaceRef;
+            void* entity = ref.m_ref.m_pEntity;
+            if (!actor || !Readable(entity, sizeof(void*)) || actor->m_bBodyHidden)
+                continue;
+            auto* spatial = query(&entity, image_ + SpatialType);
+            if (!Readable(spatial, 0xa0))
+                continue;
+            Matrix transform{};
+            Function<WorldRead>(image_, GetWorld)(spatial, &transform);
+            if (!transform.Valid())
+                continue;
+            const auto nameActor = [&] {
+                NpcSelection npc{entity, actor, index};
+                if (const char* name = actor->m_sActorName.c_str())
+                    strncpy_s(npc.name, name, _TRUNCATE);
+                return npc;
+            };
+            if (hit && (candidate.entity == entity || candidate.spatial == spatial))
+                return SetSelection({entity, spatial}, nameActor());
+
+            const auto feet = transform.Axis(3);
+            const bool prone = actor->IsDead() || actor->IsPacified();
+            const auto distance = RayNpc(start, direction, feet, prone);
+            if (distance && *distance < nearest) {
+                nearest = *distance;
+                chosen = nameActor();
+                chosenSpatial = spatial;
+            }
+        }
+        if (chosen)
+            return SetSelection({chosen->entity, chosenSpatial}, chosen);
     }
-    Function<WorldRead>(image_, GetWorld)(spatial, &originalObject_);
-    undoAvailable_ = originalObject_.Valid();
-    if (!undoAvailable_)
-        selection_ = {};
-    return undoAvailable_;
+    return hit && Readable(candidate.entity, sizeof(void*))
+        && SetSelection({candidate.entity, query(&candidate.entity, image_ + SpatialType)}, std::nullopt);
 }
 
 void Editor::Update(float delta, bool missionReady, bool menuVisible) {
@@ -314,7 +401,7 @@ void Editor::Update(float delta, bool missionReady, bool menuVisible) {
     if (input_.deselect) {
         selection_ = {};
         undoAvailable_ = false;
-        selectedActor_ = nullptr;
+        selectedNpc_.reset();
         input_.deselect = false;
         snapshot_.status = Status::Ready;
     }
@@ -323,9 +410,9 @@ void Editor::Update(float delta, bool missionReady, bool menuVisible) {
         input_.pick.reset();
     }
     if (auto* object = ResolveSelection()) {
-        snapshot_.npc = selectedActor_ != nullptr;
+        snapshot_.npc = selectedNpc_;
         const auto matrix = input_.undo && undoAvailable_ ? std::optional{originalObject_} : input_.transform;
-        if (matrix && matrix->Valid())
+        if (matrix && matrix->Valid() && Editable(object, image_))
             Function<WorldWrite>(image_, SetWorld)(object, &*matrix);
         Function<WorldRead>(image_, GetWorld)(object, &snapshot_.object);
         snapshot_.selected = snapshot_.object.Valid();
@@ -333,15 +420,15 @@ void Editor::Update(float delta, bool missionReady, bool menuVisible) {
     } else {
         snapshot_.selected = false;
         snapshot_.canUndo = false;
-        snapshot_.npc = false;
+        snapshot_.npc.reset();
         selection_ = {};
-        selectedActor_ = nullptr;
+        selectedNpc_.reset();
     }
     input_.transform.reset();
     input_.undo = false;
 }
 
-void Editor::Draw() {
+std::optional<NpcSelection> Editor::Draw() {
     std::lock_guard lock(mutex_);
     ImGui::BeginDisabled(!image_);
     ImGui::Checkbox("Freecam", &input_.enabled);
@@ -349,7 +436,7 @@ void Editor::Draw() {
     if (snapshot_.status == Status::CameraUnavailable)
         ImGui::TextDisabled("Freecam non disponibile in questa scena.");
     if (!snapshot_.active)
-        return;
+        return std::nullopt;
     ImGui::TextWrapped("Tieni premuto il tasto destro per guardarti attorno. WASD per muoverti, Spazio e Ctrl per salire e scendere.");
     if (ImGui::Button("Seleziona al centro"))
         input_.pick = Vec3{};
@@ -363,8 +450,8 @@ void Editor::Draw() {
     ImGui::EndDisabled();
     if (snapshot_.status == Status::NoObject)
         ImGui::TextDisabled("Nessun oggetto modificabile nel punto scelto.");
-    if (snapshot_.npc)
-        ImGui::TextDisabled("NPC selezionato.");
+    if (snapshot_.selected && !snapshot_.canUndo)
+        ImGui::TextDisabled("Trasformazione non modificabile per questo NPC.");
     if (ImGui::RadioButton("Sposta", operation_ == Operation::Move))
         operation_ = Operation::Move;
     ImGui::SameLine();
@@ -385,9 +472,12 @@ void Editor::Draw() {
         input_.pitch -= io.MouseDelta.y * 0.0025f;
     }
     if (!ValidProjection(snapshot_.projection) || viewport->Size.x <= 0 || viewport->Size.y <= 0)
-        return;
+        return snapshot_.selected ? snapshot_.npc : std::nullopt;
+    if (snapshot_.selected)
+        DrawSelectionFrame(snapshot_.camera, snapshot_.projection, snapshot_.object.Axis(3),
+            snapshot_.npc.has_value(), *viewport);
     bool overGizmo = false;
-    if (snapshot_.selected && !flying) {
+    if (snapshot_.selected && snapshot_.canUndo && !flying) {
         ImGuizmo::SetDrawlist(ImGui::GetForegroundDrawList());
         ImGuizmo::SetRect(viewport->Pos.x, viewport->Pos.y, viewport->Size.x, viewport->Size.y);
         ImGuizmo::SetID(0x5a17);
@@ -403,5 +493,6 @@ void Editor::Draw() {
         input_.pick = Vec3{2.f * (io.MousePos.x - viewport->Pos.x) / viewport->Size.x - 1.f,
             1.f - 2.f * (io.MousePos.y - viewport->Pos.y) / viewport->Size.y, 0.f};
     }
+    return snapshot_.selected ? snapshot_.npc : std::nullopt;
 }
 }
