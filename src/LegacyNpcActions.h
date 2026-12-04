@@ -4,7 +4,8 @@
 #include "hitman-outfit-bindings.hpp"
 
 namespace LegacyNpcActions {
-enum class Result { Idle, Pending, Unavailable, Selected, WeaponDropped, NoWeapon, Rejected };
+enum class Result { Idle, Pending, Unavailable, Selected, WeaponDropped, NoWeapon, Rejected,
+    CombatOrdered, BodyguardSpawned, GuardRequired, BodyguardLimit, TimedOut };
 
 struct Binding {
     using Drop = bool (*)(void*, const LegacyOutfits::EntityRef*, bool);

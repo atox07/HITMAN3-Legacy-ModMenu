@@ -21,6 +21,7 @@
 #include "Functions.h"
 #include "Globals.h"
 #include "IPluginInterface.h"
+#include "LegacyCombat.h"
 #include "LegacyNpcActions.h"
 #include "LegacyTargets.h"
 #include "Overlay.h"
@@ -85,7 +86,11 @@ bool IsLaunchBuild() {
         && fixed->dwFileVersionLS == 0;
 }
 
-enum class NpcAction { Move, DropWeapon };
+enum class NpcAction { Move, DropWeapon, AttackArmed, AttackUnarmed, SpawnBodyguard };
+
+using NpcResult = LegacyNpcActions::Result;
+using GameClock = std::chrono::steady_clock;
+constexpr std::size_t MaxBodyguards = 4;
 
 struct ActorRow {
     unsigned index;
@@ -98,6 +103,16 @@ struct ActorRow {
 struct NpcRequest {
     ActorRow actor;
     NpcAction action;
+    GameClock::time_point deadline{};
+    bool weaponRequested = false;
+};
+
+struct Bodyguard {
+    LegacyOutfits::EntityRef entity;
+    ZActor* actor;
+    void* opponent = nullptr;
+    GameClock::time_point readyBy;
+    bool following = false;
 };
 
 std::vector<LegacyCatalog::Item> LoadInstalledCatalog() {
@@ -130,6 +145,8 @@ private:
     void DrawActors();
     void DrawInventory();
     void OnFrame(const SGameUpdateEvent& event);
+    NpcResult ApplyCombatRequest(NpcRequest& request, void* player);
+    void UpdateBodyguards(unsigned actorCount, void* player);
 
     bool mounted_ = false;
     bool overlay_ = false;
@@ -158,6 +175,12 @@ private:
     LegacyTargets::Binding targets_;
     Spooner::Editor spooner_;
     LegacyNpcActions::Binding npcActions_;
+    LegacyCombat::Control combat_;
+    std::atomic<bool> combatAvailable_{false};
+    std::atomic<bool> spawnBodyguardAvailable_{false};
+    std::atomic<unsigned> bodyguardCount_{0};
+    std::vector<Bodyguard> bodyguards_;
+    GameClock::time_point nextBodyguardUpdate_{};
     std::atomic<bool> spoonerAvailable_{false};
     bool openSpooner_ = false;
     std::atomic<LegacyNpcActions::Result> npcResult_{LegacyNpcActions::Result::Idle};
@@ -197,6 +220,10 @@ void LegacyMenu::Init() {
         targets_ = LegacyTargets::Bind(base, size);
         spoonerAvailable_.store(spooner_.Bind(base, size));
         npcActions_ = LegacyNpcActions::Bind(base, size);
+        combatAvailable_.store(combat_.Bind(base, size));
+        spawnBodyguardAvailable_.store(combat_.CanSpawn());
+        WriteLog(combatAvailable_.load() ? "Native NPC combat goals available" : "NPC combat signatures did not match");
+        WriteLog(spawnBodyguardAvailable_.load() ? "NPC spawn bindings available" : "NPC spawn signatures did not match");
         WriteLog(spoonerAvailable_.load() ? "Spooner bindings available" : "Spooner signatures did not match");
         WriteLog(npcActions_.drop ? "Native NPC weapon drop available" : "NPC weapon drop signatures did not match");
         LegacyWorldItems::binding = LegacyWorldItems::Bind(base, size);
@@ -267,6 +294,10 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString& name, bool) {
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&) {
     spooner_.Reset();
+    combat_.Reset();
+    bodyguards_.clear();
+    bodyguardCount_.store(0);
+    nextBodyguardUpdate_ = {};
     Player::RequestNoclip(false);
     inMission_.store(false);
     LegacyGuardVisibility::requested.store(false);
@@ -305,9 +336,11 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     struct ItemFrame {
         LegacyMenu& menu;
         const std::vector<ItemRequest>& requests;
+        void* player = nullptr;
     } frame{*this, itemRequests};
     const bool ready = Player::WithCurrent([](void* player, void* context) {
-        const auto& frame = *static_cast<ItemFrame*>(context);
+        auto& frame = *static_cast<ItemFrame*>(context);
+        frame.player = player;
         for (const auto& request : frame.requests) {
             if (request.placeInWorld) {
                 if (!LegacyWorldItems::Queue(player, request.id))
@@ -342,12 +375,13 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
             npcResult_.store(LegacyNpcActions::Result::Unavailable);
         return;
     }
-    if (!scan && !request && !model && !target && !npcRequest)
-        return;
-
     auto& active = Globals::ActorManager->m_aActiveActors;
     const unsigned count = (std::min)(static_cast<unsigned>(*Globals::NextActorId),
         static_cast<unsigned>(sizeof(active) / sizeof(active[0])));
+    UpdateBodyguards(count, frame.player);
+    if (!scan && !request && !model && !target && !npcRequest)
+        return;
+
     if (npcRequest) {
         using Result = LegacyNpcActions::Result;
         const auto& row = npcRequest->actor;
@@ -366,8 +400,18 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
                     if (!row.actor->IsPacified())
                         result = LegacyNpcActions::DropWeapon(npcActions_, row.actor);
                     break;
+                case NpcAction::AttackArmed:
+                case NpcAction::AttackUnarmed:
+                case NpcAction::SpawnBodyguard:
+                    if (!row.actor->IsPacified())
+                        result = ApplyCombatRequest(*npcRequest, frame.player);
+                    break;
                 }
             }
+        }
+        if (result == Result::Pending) {
+            std::lock_guard lock(actorsMutex_);
+            npcRequest_ = *npcRequest;
         }
         npcResult_.store(result);
     }
@@ -518,6 +562,119 @@ void LegacyMenu::Draw() {
     spoonerVisible_.store(spoonerVisible);
 }
 
+NpcResult LegacyMenu::ApplyCombatRequest(NpcRequest& request, void* player) {
+    const auto now = GameClock::now();
+    if (now >= request.deadline)
+        return NpcResult::TimedOut;
+
+    auto* actor = request.actor.actor;
+    const auto target = combat_.PlayerEntity(player);
+    if (!target)
+        return NpcResult::Unavailable;
+
+    if (request.action == NpcAction::SpawnBodyguard) {
+        if (bodyguards_.size() >= MaxBodyguards)
+            return NpcResult::BodyguardLimit;
+        if (!combat_.IsGuard(actor))
+            return NpcResult::GuardRequired;
+        const auto spawn = combat_.Spawn(actor, player, static_cast<unsigned>(bodyguards_.size()));
+        switch (spawn.state) {
+        case LegacyCombat::SpawnResult::State::Loading:
+            return NpcResult::Pending;
+        case LegacyCombat::SpawnResult::State::Failed:
+            return NpcResult::Rejected;
+        case LegacyCombat::SpawnResult::State::Ready:
+            bodyguards_.push_back({spawn.guard, static_cast<ZActor*>(spawn.guard.component),
+                nullptr, now + std::chrono::seconds(3)});
+            bodyguardCount_.store(static_cast<unsigned>(bodyguards_.size()));
+            scanRequested_.store(true);
+            WriteLog("NPC spawned for bodyguard role");
+            return NpcResult::BodyguardSpawned;
+        }
+    }
+
+    if (LegacyGuardVisibility::requested.load()
+        || std::any_of(bodyguards_.begin(), bodyguards_.end(), [actor](const Bodyguard& guard) { return guard.actor == actor; }))
+        return NpcResult::Rejected;
+    if (request.action == NpcAction::AttackArmed) {
+        if (!combat_.IsGuard(actor))
+            return NpcResult::GuardRequired;
+        if (!combat_.HasWeapon(actor)) {
+            if (!request.weaponRequested)
+                request.weaponRequested = combat_.Arm(actor);
+            return request.weaponRequested ? NpcResult::Pending : NpcResult::NoWeapon;
+        }
+    } else if (combat_.HasWeapon(actor)) {
+        const auto result = LegacyNpcActions::DropWeapon(npcActions_, actor);
+        if (result != NpcResult::WeaponDropped)
+            return result;
+    }
+
+    if (!combat_.Attack(actor, target))
+        return NpcResult::Rejected;
+    WriteLog("Native kill goal issued against Agent 47");
+    return NpcResult::CombatOrdered;
+}
+
+void LegacyMenu::UpdateBodyguards(unsigned actorCount, void* player) {
+    const auto now = GameClock::now();
+    if (bodyguards_.empty() || now < nextBodyguardUpdate_)
+        return;
+    nextBodyguardUpdate_ = now + std::chrono::milliseconds(125);
+    const auto playerEntity = combat_.PlayerEntity(player);
+    if (!playerEntity)
+        return;
+
+    const auto& active = Globals::ActorManager->m_aActiveActors;
+    const auto* begin = &active[0];
+    const auto* end = begin + actorCount;
+    const auto isBodyguard = [this](const ZActor* actor) {
+        return std::any_of(bodyguards_.begin(), bodyguards_.end(), [actor](const Bodyguard& guard) { return guard.actor == actor; });
+    };
+    void* threat = nullptr;
+    for (auto entry = begin; entry != end; ++entry) {
+        auto* actor = entry->m_pInterfaceRef;
+        if (actor && entry->m_ref.m_pEntity && !isBodyguard(actor) && !actor->IsDead()
+            && !actor->IsPacified() && combat_.HasWeapon(actor) && combat_.TargetsForCombat(actor, playerEntity)) {
+            threat = entry->m_ref.m_pEntity;
+            break;
+        }
+    }
+
+    std::erase_if(bodyguards_, [&](Bodyguard& guard) {
+        const auto* entry = std::find_if(begin, end, [&](const auto& actor) {
+            return actor.m_pInterfaceRef == guard.actor && actor.m_ref.m_pEntity == guard.entity.entity;
+        });
+        if (entry == end)
+            return now >= guard.readyBy;
+        if (guard.actor->IsDead())
+            return true;
+        if (guard.actor->IsPacified())
+            return false;
+        if (!guard.following) {
+            guard.following = combat_.Follow(guard.actor, playerEntity);
+            if (guard.following) {
+                if (!combat_.HasWeapon(guard.actor))
+                    combat_.Arm(guard.actor);
+                WriteLog("Native escort goal issued to bodyguard");
+            }
+        }
+        if (guard.opponent == threat || !guard.following)
+            return false;
+        if (guard.opponent && std::any_of(begin, end, [&](const auto& actor) {
+                return actor.m_ref.m_pEntity == guard.opponent && actor.m_pInterfaceRef;
+            }))
+            combat_.StopAttack(guard.actor, guard.opponent);
+        guard.opponent = nullptr;
+        if (threat && combat_.Attack(guard.actor, threat))
+            guard.opponent = threat;
+        else
+            guard.following = combat_.Follow(guard.actor, playerEntity);
+        return false;
+    });
+    bodyguardCount_.store(static_cast<unsigned>(bodyguards_.size()));
+}
+
 void LegacyMenu::DrawActors() {
     if (ImGui::Button("Aggiorna elenco"))
         scanRequested_.store(true);
@@ -546,7 +703,6 @@ void LegacyMenu::DrawActors() {
     if (modelResult_.load() < 0)
         ImGui::TextDisabled("Modello non disponibile per questo NPC.");
 
-    using NpcResult = LegacyNpcActions::Result;
     const bool canEdit = inMission_.load() && selected_ >= 0
         && static_cast<std::size_t>(selected_) < actors_.size() && npcResult_.load() != NpcResult::Pending;
     ImGui::BeginDisabled(!canEdit || !spoonerAvailable_.load());
@@ -563,6 +719,28 @@ void LegacyMenu::DrawActors() {
         npcResult_.store(NpcResult::Pending);
     }
     ImGui::EndDisabled();
+    const auto requestAction = [this](NpcAction action) {
+        npcRequest_ = NpcRequest{actors_[static_cast<std::size_t>(selected_)], action,
+            GameClock::now() + std::chrono::seconds(8)};
+        npcResult_.store(NpcResult::Pending);
+    };
+    ImGui::BeginDisabled(!canEdit || !combatAvailable_.load() || LegacyGuardVisibility::requested.load());
+    if (ImGui::Button("Attacca 47 (armato)"))
+        requestAction(NpcAction::AttackArmed);
+    ImGui::SameLine();
+    if (ImGui::Button("Attacca 47 (disarmato)"))
+        requestAction(NpcAction::AttackUnarmed);
+    ImGui::EndDisabled();
+    if (LegacyGuardVisibility::requested.load())
+        ImGui::TextDisabled("Disattiva 'L'IA ignora 47' per usare i comandi di combattimento.");
+
+    ImGui::BeginDisabled(!canEdit || !spawnBodyguardAvailable_.load() || bodyguardCount_.load() >= MaxBodyguards);
+    if (ImGui::Button("Genera bodyguard"))
+        requestAction(NpcAction::SpawnBodyguard);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%u / %u", bodyguardCount_.load(), static_cast<unsigned>(MaxBodyguards));
+
     switch (npcResult_.load()) {
     case NpcResult::Idle:
     case NpcResult::Selected: break;
@@ -570,7 +748,12 @@ void LegacyMenu::DrawActors() {
     case NpcResult::Unavailable: ImGui::TextDisabled("NPC non disponibile per questa azione."); break;
     case NpcResult::WeaponDropped: ImGui::TextUnformatted("Arma principale lasciata a terra."); break;
     case NpcResult::NoWeapon: ImGui::TextDisabled("Questo NPC non ha un'arma principale."); break;
-    case NpcResult::Rejected: ImGui::TextDisabled("Il gioco ha rifiutato il rilascio dell'arma."); break;
+    case NpcResult::Rejected: ImGui::TextDisabled("Il gioco ha rifiutato l'azione."); break;
+    case NpcResult::CombatOrdered: ImGui::TextUnformatted("Ordine di attacco inviato."); break;
+    case NpcResult::BodyguardSpawned: ImGui::TextUnformatted("Bodyguard generato."); break;
+    case NpcResult::GuardRequired: ImGui::TextDisabled("Seleziona una guardia attiva."); break;
+    case NpcResult::BodyguardLimit: ImGui::TextDisabled("Numero massimo di bodyguard raggiunto."); break;
+    case NpcResult::TimedOut: ImGui::TextDisabled("Il gioco non ha finito di caricare la risorsa."); break;
     }
 
     const auto targetStatus = targetResult_.load();

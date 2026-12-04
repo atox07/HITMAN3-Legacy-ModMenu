@@ -46,6 +46,7 @@ if(NOT EXISTS "${IMGUIZMO_ROOT}/src/ImGuizmo.cpp")
 endif()
 
 add_library(LegacyModMenu SHARED
+    src/LegacyCombat.cpp
     src/LegacyMenu.cpp
     src/Overlay.cpp
     src/Player.cpp
