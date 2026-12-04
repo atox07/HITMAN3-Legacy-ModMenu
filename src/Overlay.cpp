@@ -452,6 +452,11 @@ bool Overlay::Input(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
         || message == WM_INPUT;
 }
 
+bool Overlay::IsOpen() {
+    const auto* instance = renderer.load();
+    return instance && instance->open.load();
+}
+
 bool Overlay::GameInputAvailable() {
     const auto* instance = renderer.load();
     if (!instance || instance->open.load())

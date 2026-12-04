@@ -15,12 +15,15 @@ An offline plugin for the Windows x64 launch build of HITMAN 3 (3.10.0.0), targe
 
 - **L’IA ignora 47** enables the launch build’s AI visibility flag for 47 until it is switched off or the mission changes.
 - **Travestiti con l’aspetto esatto dell’NPC** uses the NPC variant when taking clothes through the game’s interaction. It also checks eligible bodies whose outfit normally lacks a variant for 47.
+- In **NPC**, **Apri NPC in Spooner** selects the whole character and activates the free camera. Use **Sposta**, **Ruota** or **Ripristina trasformazione** on the NPC. The NPC's AI can resume its routine after moving.
+- **Fai cadere arma principale** uses the engine's world drop for the selected NPC's main weapon. The NPC can pick up another weapon.
 - **Usa modello NPC** in the **NPC** tab copies the selected NPC’s appearance while retaining 47’s current disguise role.
+- **Spooner** is an experimental editor. Enable **Freecam**, then hold the right mouse button to look around. Use WASD, Space and Ctrl to fly and Shift for faster movement. Click a prop in the scene or pick one at the center, then select **Sposta** or **Ruota** and drag the gizmo. Leaving the tab or closing F7 restores the game camera. Editable props must have a collision hit and their own spatial transform.
 - **Inventario** reads the catalogue from the installed game’s `Runtime` packages. Search by name, type or ID, then choose **Aggiungi all’inventario** or **Genera a terra**. The engine can reject internal entries that lack a usable item resource.
 
 ## Build and install
 
-1. Open **Actions → Build mod DLL → Run workflow**.
+1. Open **Actions → Build mod DLL → Run workflow** and select the `main` branch.
 2. Download the **HITMAN3-Legacy-ModMenu-x64** artifact from the completed run.
 3. With the game closed, merge the artifact's `Retail` directory into the game's `Retail` directory. Copy `dinput8.dll` and `ZHMModSDK.dll` beside `HITMAN3.exe`, and copy `LegacyModMenu.dll` into `Retail/mods`. Replace the previous versions of these files.
 4. Launch the game, enter an offline mission and press **F7**. Remove `LegacyModMenu.dll` to uninstall this plugin.
@@ -31,4 +34,4 @@ Open `%TEMP%\HITMAN3-LegacyLoader.log` to see where the proxy looks for the SDK 
 
 Open `%TEMP%\HITMAN3-LegacyModMenu.log` to see plugin initialization, F7 events and panel creation. This file is reset when the SDK calls the plugin's initialization hook.
 
-The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The overlay uses Dear ImGui and the item catalogue uses JSON for Modern C++. Both licenses are included in the artifact. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.
+The workflow builds the loader and plugin from a pinned ZHMModSDK revision and the patch in `patches/loader-diagnostics.patch`. The overlay uses Dear ImGui and ImGuizmo, and the item catalogue uses JSON for Modern C++. Their licenses are included in the artifact. The game executable is not included. Source and binaries are distributed under GPL-3.0-only.

@@ -40,10 +40,17 @@ FetchContent_Declare(nlohmann_json
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
+set(IMGUIZMO_ROOT "${CMAKE_SOURCE_DIR}/imguizmo" CACHE PATH "ImGuizmo checkout")
+if(NOT EXISTS "${IMGUIZMO_ROOT}/src/ImGuizmo.cpp")
+    message(FATAL_ERROR "Set IMGUIZMO_ROOT to the ImGuizmo checkout.")
+endif()
+
 add_library(LegacyModMenu SHARED
     src/LegacyMenu.cpp
     src/Overlay.cpp
     src/Player.cpp
+    src/Spooner.cpp
+    "${IMGUIZMO_ROOT}/src/ImGuizmo.cpp"
     "${IMGUI_ROOT}/imgui.cpp"
     "${IMGUI_ROOT}/imgui_draw.cpp"
     "${IMGUI_ROOT}/imgui_tables.cpp"
@@ -51,7 +58,7 @@ add_library(LegacyModMenu SHARED
     "${IMGUI_ROOT}/backends/imgui_impl_win32.cpp"
     "${IMGUI_ROOT}/backends/imgui_impl_dx12.cpp"
 )
-target_include_directories(LegacyModMenu PRIVATE "${IMGUI_ROOT}" "${IMGUI_ROOT}/backends")
+target_include_directories(LegacyModMenu PRIVATE "${IMGUI_ROOT}" "${IMGUI_ROOT}/backends" "${IMGUIZMO_ROOT}/src")
 set_target_properties(LegacyModMenu PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED YES

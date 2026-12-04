@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <Windows.h>
 #include <imgui.h>
+#include <ImGuizmo.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,10 +21,12 @@
 #include "Functions.h"
 #include "Globals.h"
 #include "IPluginInterface.h"
+#include "LegacyNpcActions.h"
 #include "LegacyTargets.h"
 #include "Overlay.h"
 #include "Player.h"
 #include "SGameUpdateEvent.h"
+#include "Spooner.h"
 #include "ZActor.h"
 #include "hitman-catalog.hpp"
 #include "hitman-disguise-hooks.hpp"
@@ -82,12 +85,19 @@ bool IsLaunchBuild() {
         && fixed->dwFileVersionLS == 0;
 }
 
+enum class NpcAction { Move, DropWeapon };
+
 struct ActorRow {
     unsigned index;
     ZActor* actor;
     ZEntityType** entity;
     bool pacified;
     wchar_t label[256];
+};
+
+struct NpcRequest {
+    ActorRow actor;
+    NpcAction action;
 };
 
 std::vector<LegacyCatalog::Item> LoadInstalledCatalog() {
@@ -133,6 +143,7 @@ private:
     std::optional<ActorRow> wake_;
     std::optional<ActorRow> model_;
     std::optional<ActorRow> target_;
+    std::optional<NpcRequest> npcRequest_;
     std::mutex inventoryMutex_;
     std::vector<ItemRequest> itemRequests_;
     std::future<std::vector<LegacyCatalog::Item>> catalogLoad_;
@@ -145,6 +156,12 @@ private:
     bool visibilityAvailable_ = false;
     LegacyInventory::Binding inventory_;
     LegacyTargets::Binding targets_;
+    Spooner::Editor spooner_;
+    LegacyNpcActions::Binding npcActions_;
+    std::atomic<bool> spoonerAvailable_{false};
+    bool openSpooner_ = false;
+    std::atomic<LegacyNpcActions::Result> npcResult_{LegacyNpcActions::Result::Idle};
+    std::atomic<bool> spoonerVisible_{false};
     std::atomic<bool> inMission_{false};
     std::atomic<int> inventoryResult_{0};
     std::atomic<int> modelResult_{0};
@@ -178,6 +195,10 @@ void LegacyMenu::Init() {
         visibilityAvailable_ = LegacyGuardVisibility::Bind(base, size);
         inventory_ = LegacyInventory::Bind(base, size);
         targets_ = LegacyTargets::Bind(base, size);
+        spoonerAvailable_.store(spooner_.Bind(base, size));
+        npcActions_ = LegacyNpcActions::Bind(base, size);
+        WriteLog(spoonerAvailable_.load() ? "Spooner bindings available" : "Spooner signatures did not match");
+        WriteLog(npcActions_.drop ? "Native NPC weapon drop available" : "NPC weapon drop signatures did not match");
         LegacyWorldItems::binding = LegacyWorldItems::Bind(base, size);
         WriteLog(disguiseHooks_ ? "Native model and disguise hooks installed" : "Model and disguise signatures did not match");
         WriteLog(visibilityAvailable_ ? "Native AI visibility toggle available" : "AI visibility signatures did not match");
@@ -245,6 +266,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, bool, AppOption, const ZString& name, bool) {
 }
 
 DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneData&) {
+    spooner_.Reset();
     Player::RequestNoclip(false);
     inMission_.store(false);
     LegacyGuardVisibility::requested.store(false);
@@ -253,6 +275,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
     inventoryResult_.store(0);
     modelResult_.store(0);
     targetResult_.store(LegacyTargets::Result::Idle);
+    npcResult_.store(LegacyNpcActions::Result::Idle);
     {
         std::lock_guard lock(inventoryMutex_);
         itemRequests_.clear();
@@ -263,6 +286,7 @@ DECLARE_PLUGIN_DETOUR(LegacyMenu, void, SceneLoad, ZEntitySceneContext*, ZSceneD
         wake_.reset();
         model_.reset();
         target_.reset();
+        npcRequest_.reset();
         ++revision_;
     }
     scanRequested_ = true;
@@ -295,27 +319,58 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
     }, &frame);
     inMission_.store(ready);
     LegacyGuardVisibility::Update(ready);
+    const bool menuOpen = Overlay::IsOpen();
+    const bool editingScene = menuOpen && spoonerVisible_.load();
+    spooner_.Update(static_cast<float>(event.m_GameTimeDelta.ToSeconds()), ready, editingScene);
     const bool scan = scanRequested_.exchange(false);
     std::optional<ActorRow> request;
     std::optional<ActorRow> model;
     std::optional<ActorRow> target;
+    std::optional<NpcRequest> npcRequest;
     {
         std::lock_guard lock(actorsMutex_);
         request.swap(wake_);
         model.swap(model_);
         target.swap(target_);
+        if (npcRequest_ && (npcRequest_->action != NpcAction::Move || editingScene || !menuOpen || !ready))
+            npcRequest.swap(npcRequest_);
     }
     if (!Globals::ActorManager || !Globals::NextActorId) {
         if (target)
             targetResult_.store(LegacyTargets::Result::ActorUnavailable);
+        if (npcRequest)
+            npcResult_.store(LegacyNpcActions::Result::Unavailable);
         return;
     }
-    if (!scan && !request && !model && !target)
+    if (!scan && !request && !model && !target && !npcRequest)
         return;
 
     auto& active = Globals::ActorManager->m_aActiveActors;
     const unsigned count = (std::min)(static_cast<unsigned>(*Globals::NextActorId),
         static_cast<unsigned>(sizeof(active) / sizeof(active[0])));
+    if (npcRequest) {
+        using Result = LegacyNpcActions::Result;
+        const auto& row = npcRequest->actor;
+        auto result = Result::Unavailable;
+        if (ready && row.index < count) {
+            const auto& current = active[row.index];
+            if (current.m_pInterfaceRef == row.actor && current.m_ref.m_pEntity == row.entity
+                && !row.actor->IsDead() && !row.actor->m_bBodyHidden
+                && !row.actor->m_bIsBeingDragged && !row.actor->m_bIsBeingDumped) {
+                switch (npcRequest->action) {
+                case NpcAction::Move:
+                    if (editingScene && spooner_.SelectNpc(row.entity, row.actor))
+                        result = Result::Selected;
+                    break;
+                case NpcAction::DropWeapon:
+                    if (!row.actor->IsPacified())
+                        result = LegacyNpcActions::DropWeapon(npcActions_, row.actor);
+                    break;
+                }
+            }
+        }
+        npcResult_.store(result);
+    }
     if (target) {
         auto result = LegacyTargets::Result::ActorUnavailable;
         if (!ready) {
@@ -386,6 +441,8 @@ void LegacyMenu::OnFrame(const SGameUpdateEvent& event) {
 }
 
 void LegacyMenu::Draw() {
+    bool spoonerVisible = false;
+    ImGuizmo::BeginFrame();
     ImGui::SetNextWindowSize(ImVec2(540, 390), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(30, 30), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("HITMAN 3 Legacy Mod Menu")) {
@@ -443,10 +500,22 @@ void LegacyMenu::Draw() {
                 DrawInventory();
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("Spooner", nullptr,
+                    openSpooner_ ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
+                openSpooner_ = false;
+                spoonerVisible = true;
+                if (npcResult_.load() == LegacyNpcActions::Result::Unavailable)
+                    ImGui::TextDisabled("NPC non disponibile per questa azione.");
+                if (!spoonerAvailable_.load())
+                    ImGui::TextDisabled("Editor non disponibile per questa build del gioco.");
+                spooner_.Draw();
+                ImGui::EndTabItem();
+            }
             ImGui::EndTabBar();
         }
     }
     ImGui::End();
+    spoonerVisible_.store(spoonerVisible);
 }
 
 void LegacyMenu::DrawActors() {
@@ -476,6 +545,33 @@ void LegacyMenu::DrawActors() {
     ImGui::EndDisabled();
     if (modelResult_.load() < 0)
         ImGui::TextDisabled("Modello non disponibile per questo NPC.");
+
+    using NpcResult = LegacyNpcActions::Result;
+    const bool canEdit = inMission_.load() && selected_ >= 0
+        && static_cast<std::size_t>(selected_) < actors_.size() && npcResult_.load() != NpcResult::Pending;
+    ImGui::BeginDisabled(!canEdit || !spoonerAvailable_.load());
+    if (ImGui::Button("Apri NPC in Spooner")) {
+        npcRequest_ = NpcRequest{actors_[static_cast<std::size_t>(selected_)], NpcAction::Move};
+        npcResult_.store(NpcResult::Pending);
+        openSpooner_ = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!canEdit || !npcActions_.drop);
+    if (ImGui::Button("Fai cadere arma principale")) {
+        npcRequest_ = NpcRequest{actors_[static_cast<std::size_t>(selected_)], NpcAction::DropWeapon};
+        npcResult_.store(NpcResult::Pending);
+    }
+    ImGui::EndDisabled();
+    switch (npcResult_.load()) {
+    case NpcResult::Idle:
+    case NpcResult::Selected: break;
+    case NpcResult::Pending: ImGui::TextDisabled("Azione in corso."); break;
+    case NpcResult::Unavailable: ImGui::TextDisabled("NPC non disponibile per questa azione."); break;
+    case NpcResult::WeaponDropped: ImGui::TextUnformatted("Arma principale lasciata a terra."); break;
+    case NpcResult::NoWeapon: ImGui::TextDisabled("Questo NPC non ha un'arma principale."); break;
+    case NpcResult::Rejected: ImGui::TextDisabled("Il gioco ha rifiutato il rilascio dell'arma."); break;
+    }
 
     const auto targetStatus = targetResult_.load();
     const bool canMark = targets_.manager && inMission_.load() && selected_ >= 0
